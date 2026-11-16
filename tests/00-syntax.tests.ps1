@@ -88,6 +88,22 @@ foreach ($script in $referenced) {
 }
 Write-Host "workflow references: $($referenced -join ', ')"
 
+# ---- disk space is reclaimed before the gate that checks it ---------------------------
+# The runner's free space varies by a couple of GB between image revisions, so the 30 GB preflight
+# sits right at the boundary. The cleanup step has to come first, or the build fails on a full disk
+# at a point that only shows up after the ISO download.
+$freeIndex = $workflow.IndexOf('name: Free disk space')
+$preflightIndex = $workflow.IndexOf('name: Preflight')
+if ($freeIndex -lt 0) {
+    Write-Host '  FAIL workflow has no disk cleanup step before the space check' -ForegroundColor Red
+    [void]$failures.Add('workflow:no-disk-cleanup')
+} elseif ($preflightIndex -ge 0 -and $freeIndex -gt $preflightIndex) {
+    Write-Host '  FAIL disk cleanup runs after preflight checked the space' -ForegroundColor Red
+    [void]$failures.Add('workflow:cleanup-after-preflight')
+} else {
+    Write-Host '  disk cleanup precedes the space check'
+}
+
 # ---- provision scripts the first logon depends on ------------------------------------
 $firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
 $called = [regex]::Matches($firstBoot, "'([A-Za-z\-]+\.ps1)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique

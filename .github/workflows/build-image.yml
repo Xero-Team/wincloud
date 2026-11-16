@@ -53,6 +53,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # windows-2025 预装了一批这个构建完全用不到的工具链。回收它们是为了让 30 GB 的门禁
+      # 保持诚实，而不是把门槛调低：runner 每次镜像修版的剩余空间在 29–31 GB 之间浮动，
+      # 贴着线过就会随机失败，而失败点要等到下载完 ISO 之后才会暴露，白烧一小时。
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          $before = [math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1)
+          Write-Host "C: $before GB free before cleanup"
+          $targets = @(
+            'C:\hostedtoolcache\windows'
+            'C:\Program Files\Android'
+            'C:\Program Files\Haskell'
+            'C:\Program Files\dotnet\sdk'
+            'C:\Program Files\Google\Chrome'
+          )
+          foreach ($path in $targets) {
+            if (-not (Test-Path -LiteralPath $path)) {
+              Write-Host "absent, skipped: $path"
+              continue
+            }
+            $mb = [math]::Round((Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue |
+              Measure-Object -Property Length -Sum).Sum / 1MB)
+            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "removed $path ($mb MB)"
+          }
+          $after = [math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1)
+          Write-Host "C: $after GB free after cleanup (reclaimed $([math]::Round($after - $before, 1)) GB)"
+
       - name: Preflight
         shell: pwsh
         run: |
