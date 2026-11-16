@@ -146,6 +146,40 @@ foreach ($script in $pipelineScripts) {
 }
 if ($failures.Count -eq 0) { Write-Host "  $($pipelineScripts.Count) pipeline scripts end with exit 0" }
 
+# ---- oscdimg argument list -----------------------------------------------------------
+# Inside an array literal the comma binds tighter than '+', so `'-l' + $label,` yields two
+# elements and shifts every positional argument after it. oscdimg then read the label as its
+# source folder, treated the media tree as the output file to overwrite and failed with
+# 'Could not delete existing file "C:\winbuild\media"'. Assert the builder's arity, not the text.
+$packAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $repo 'scripts/06-pack-iso.ps1'), [ref]$null, [ref]$null)
+$packFn = $packAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Get-OscdimgArguments'
+    }, $true) | Select-Object -First 1
+if (-not $packFn) {
+    Write-Host '  FAIL 06-pack-iso.ps1 has no Get-OscdimgArguments builder' -ForegroundColor Red
+    [void]$failures.Add('oscdimg:no-builder')
+} else {
+    . ([scriptblock]::Create($packFn.Extent.Text))
+    $built = @(Get-OscdimgArguments -BiosBoot 'C:\m\boot\etfsboot.com' -EfiBoot 'C:\m\efi\efisys.bin' `
+            -MediaDir 'C:\m' -IsoPath 'C:\out\a.iso')
+    if ($built.Count -ne 8) {
+        Write-Host "  FAIL oscdimg argument list has $($built.Count) entries, expected 8" -ForegroundColor Red
+        [void]$failures.Add('oscdimg:arity')
+    }
+    if ($built[4] -ne '-lWINDOWS_CUSTOM') {
+        Write-Host "  FAIL oscdimg label must be attached to -l, got '$($built[4])'" -ForegroundColor Red
+        [void]$failures.Add('oscdimg:label')
+    }
+    if ($built[6] -ne 'C:\m' -or $built[7] -ne 'C:\out\a.iso') {
+        Write-Host "  FAIL oscdimg source/output are not the last two positionals: '$($built[6])' '$($built[7])'" -ForegroundColor Red
+        [void]$failures.Add('oscdimg:positionals')
+    }
+    if ($failures.Count -eq 0) { Write-Host '  oscdimg arguments: 8 entries, label attached, source then output' }
+}
+
 if ($failures.Count -gt 0) {
     throw "syntax/shape validation failed: $($failures -join ', ')"
 }
