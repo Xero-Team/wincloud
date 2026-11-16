@@ -86,7 +86,10 @@ try {
     foreach ($font in @($service.fonts)) {
         if (-not $font) { continue }
         foreach ($fileName in @($font.files)) {
-            Add-Check -Name "font embedded: $fileName" -Passed (Test-Path -LiteralPath (Join-Path $payloadDir "fonts\$fileName"))
+            # Fonts live under payload\fonts: 04 stages them into <staging>\payload\fonts and
+            # Configure-Shell reads them from $PayloadDir\fonts. Checking <provision>\fonts
+            # instead asserted a path nothing ever writes to.
+            Add-Check -Name "font embedded: $fileName" -Passed (Test-Path -LiteralPath (Join-Path $payloadDir "payload\fonts\$fileName"))
         }
     }
 
@@ -149,10 +152,14 @@ try {
         }
     }
 
+    # 04 disables with `-Remove`, so the feature's payload leaves the image; Get-WindowsOptionalFeature
+    # then reports either State=Disabled or no record at all. Both satisfy "not enabled", and the
+    # observed value goes into the detail so the report says what was actually seen.
     $featureResults = @($service.features | Where-Object { $_.status -eq 'disabled' })
     foreach ($entry in $featureResults) {
         $feature = Get-WindowsOptionalFeature -Path $verifyDir -FeatureName $entry.rule -ErrorAction SilentlyContinue
-        Add-Check -Name "feature disabled: $($entry.rule)" -Passed ($feature -and $feature.State -eq 'Disabled')
+        $stateNow = if ($feature) { [string]$feature.State } else { 'absent' }
+        Add-Check -Name "feature disabled: $($entry.rule)" -Passed ($stateNow -in @('Disabled', 'absent')) -Detail "state=$stateNow"
     }
 
     $imageInfo = Get-WindowsImage -ImagePath $wimPath -Index 1

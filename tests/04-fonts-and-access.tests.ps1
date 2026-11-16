@@ -95,4 +95,28 @@ Write-Host "ordering: access at $accessIndex, shell at $shellIndex"
 if ($accessIndex -lt 0 -or $shellIndex -lt 0) { throw 'FirstBoot does not call both configuration scripts' }
 if ($accessIndex -gt $shellIndex) { throw 'access configuration must run before shell configuration' }
 
+# ---- the checker must look where the build writes ------------------------------------
+# The seventh run failed verification on six fonts and one feature, neither because the image was
+# wrong: fonts are staged under payload\fonts (04 stages them there and Configure-Shell reads them
+# from $PayloadDir\fonts), and Disable-WindowsOptionalFeature -Remove can leave no feature record
+# at all, which the old check read as "not disabled".
+$verify = Get-Content -LiteralPath (Join-Path $repo 'scripts/07-verify.ps1') -Raw
+$shellScript = Get-Content -LiteralPath (Join-Path $repo 'provision/Configure-Shell.ps1') -Raw
+if (-not $verify.Contains('payload\fonts')) {
+    throw '07-verify does not look for fonts under payload\fonts'
+}
+if ($verify.Contains('Join-Path $payloadDir "fonts\')) {
+    throw '07-verify still checks a font path that no build step writes'
+}
+if (-not $verify.Contains("@('Disabled', 'absent')")) {
+    throw '07-verify does not accept a removed feature as disabled'
+}
+if (-not $verify.Contains('-Detail "state=$stateNow"')) {
+    throw '07-verify does not record the observed feature state'
+}
+if (-not $shellScript.Contains("Join-Path `$PayloadDir 'fonts'")) {
+    throw 'Configure-Shell does not read fonts from $PayloadDir\fonts'
+}
+Write-Host 'verify paths: fonts under payload\fonts, removed features accepted'
+
 Write-Host "`nALL FONT/ACCESS CHECKS PASSED"
