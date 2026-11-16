@@ -45,11 +45,24 @@ if ($requestedUrl) {
     $fidoSha256 = Get-Sha256 -Path $fidoPath
     Write-Detail "Fido sha256: $fidoSha256"
 
-    $resolved = @(& $fidoPath -Win $Version -Rel $Release -Ed $Edition -Lang $Language -Arch $Arch -GetUrl) |
-        Where-Object { "$_" -match '^https?://' } |
-        Select-Object -Last 1
+    # Fido probes properties that may not exist on the API response ($response.Errors) and counts on
+    # PowerShell's lenient default to read them as $null. This script runs under
+    # Set-StrictMode -Version Latest, which makes that probe a terminating error, so Fido gets its
+    # own process: no inherited strict mode, no $ErrorActionPreference, and no functions or session
+    # state leaking in either direction. Downgrading our own strict mode instead would trade a
+    # hard-to-see failure here for no checking anywhere else.
+    $hostPath = if ($PSVersionTable.PSEdition -eq 'Core') { (Get-Process -Id $PID).Path } else { 'powershell.exe' }
+    $fidoOutput = & $hostPath -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $fidoPath `
+        -Win $Version -Rel $Release -Ed $Edition -Lang $Language -Arch $Arch -GetUrl 2>&1 |
+        ForEach-Object { "$_" }
+    $fidoExit = $LASTEXITCODE
+
+    $resolved = @($fidoOutput | Where-Object { $_ -match '^https?://' } | Select-Object -Last 1)
     if (-not $resolved) {
-        throw "Fido returned no download URL for -Win $Version -Rel $Release -Ed $Edition -Lang $Language -Arch $Arch"
+        # Fido's own error text is the only diagnostic worth having at this point; surface it
+        # rather than replacing it with a generic message.
+        $fidoOutput | Select-Object -Last 20 | ForEach-Object { Write-Detail $_ }
+        throw "Fido returned no download URL (exit $fidoExit) for -Win $Version -Rel $Release -Ed $Edition -Lang $Language -Arch $Arch"
     }
     $requestedUrl = "$resolved".Trim()
 }

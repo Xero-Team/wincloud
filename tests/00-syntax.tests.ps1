@@ -99,6 +99,22 @@ foreach ($script in $called) {
 }
 Write-Host "FirstBoot calls: $($called -join ', ')"
 
+# ---- Fido must run out of process ----------------------------------------------------
+# Fido reads properties that may not exist on the API response ($response.Errors) and depends on
+# PowerShell's lenient default to get $null back. Invoked in-process it inherits this repo's
+# Set-StrictMode -Version Latest, which turns that probe into a terminating error - the first CI
+# run failed exactly that way. The call has to stay a child process.
+$fetch = Get-Content -LiteralPath (Join-Path $repo 'scripts/01-fetch-source.ps1') -Raw
+if ($fetch -match '&\s*\$fidoPath') {
+    Write-Host '  FAIL 01-fetch-source.ps1 invokes Fido in-process under strict mode' -ForegroundColor Red
+    [void]$failures.Add('fido:in-process')
+}
+if ($fetch -notmatch '-File \$fidoPath') {
+    Write-Host '  FAIL 01-fetch-source.ps1 does not launch Fido as a child process' -ForegroundColor Red
+    [void]$failures.Add('fido:no-child-process')
+}
+if ($failures.Count -eq 0) { Write-Host '  Fido runs out of process' }
+
 if ($failures.Count -gt 0) {
     throw "syntax/shape validation failed: $($failures -join ', ')"
 }
