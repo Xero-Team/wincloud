@@ -1,0 +1,27 @@
+name: validate
+
+# 每次改动都跑：解析所有脚本与 YAML，检查 preset 形状与脚本引用是否对得上。
+# 这些检查秒级完成，比在 Windows runner 上等 30 分钟才发现名字写错划算。
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install powershell-yaml
+        shell: pwsh
+        run: Install-Module powershell-yaml -RequiredVersion 0.4.7 -Scope CurrentUser -Force
+
+      - name: Run test suite
+        shell: pwsh
+        run: ./tests/run-all.ps1

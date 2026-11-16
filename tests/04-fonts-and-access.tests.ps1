@@ -1,0 +1,98 @@
+# Local harness for the font staging rules and access/font preset sections.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$repo = Split-Path -Parent $PSScriptRoot
+Import-Module (Join-Path $repo 'scripts/lib/Common.psm1') -Force
+
+$preset = Read-Preset -Path (Join-Path $repo 'presets/pro.yaml')
+$provision = $preset['provision']
+
+# ---- fonts --------------------------------------------------------------------------
+$fontRules = @($provision['fonts'])
+Write-Host "font entries: $($fontRules.Count)"
+foreach ($rule in $fontRules) {
+    $name = [string]$rule['name']
+    $face = [string]$rule['face']
+    $sha = [string]$rule['sha256']
+    $weights = @($rule['weights'])
+    Write-Host ("  {0} | face='{1}' | pinned={2} | weights={3}" -f $name, $face, [bool]$sha, ($weights -join ','))
+    if (-not $name -or -not $face) { throw 'font entry missing name or face' }
+    if (-not $sha) { throw "font entry '$name' is not pinned; a release zip is immutable so pin it" }
+    if ($weights.Count -eq 0) { throw "font entry '$name' has no weights" }
+}
+
+# Weight matching must select exactly the intended files out of the real archive listing.
+$archiveFiles = @(
+    'MapleMono-NF-SemiBold.ttf', 'MapleMono-NF-SemiBoldItalic.ttf', 'MapleMono-NF-Italic.ttf',
+    'MapleMono-NF-Medium.ttf', 'MapleMono-NF-ThinItalic.ttf', 'MapleMono-NF-ExtraBoldItalic.ttf',
+    'MapleMono-NF-LightItalic.ttf', 'MapleMono-NF-Regular.ttf', 'MapleMono-NF-ExtraLight.ttf',
+    'MapleMono-NF-ExtraBold.ttf', 'MapleMono-NF-Bold.ttf', 'MapleMono-NF-Thin.ttf',
+    'MapleMono-NF-MediumItalic.ttf', 'MapleMono-NF-Light.ttf', 'MapleMono-NF-BoldItalic.ttf'
+)
+$selected = @()
+foreach ($weight in @($fontRules[0]['weights'])) {
+    $pattern = '-' + [regex]::Escape([string]$weight) + '$'
+    $matched = @($archiveFiles | Where-Object { ($_ -replace '\.ttf$', '') -match $pattern })
+    if ($matched.Count -ne 1) { throw "weight '$weight' matched $($matched.Count) files, expected exactly 1" }
+    $selected += $matched[0]
+}
+Write-Host "selected: $($selected -join ', ')"
+if ($selected -contains 'MapleMono-NF-Thin.ttf') { throw 'Thin was selected but not requested' }
+if ($selected -notcontains 'MapleMono-NF-Regular.ttf') { throw 'Regular must be selected' }
+
+# The pinned hash must be the one Microsoft-adjacent upstream published, and it must match the
+# archive this repository was built against.
+$cacheDir = if ($env:WINCLOUD_TEST_CACHE) { $env:WINCLOUD_TEST_CACHE } else { [System.IO.Path]::GetTempPath() }
+$mapleZip = Join-Path $cacheDir 'maple-nf.zip'
+if (Test-Path -LiteralPath $mapleZip) {
+    $actual = Get-Sha256 -Path $mapleZip
+    Write-Host "archive sha256: $actual"
+    if ($actual -ne ([string]$fontRules[0]['sha256']).ToLowerInvariant()) {
+        throw 'font sha256 in preset does not match the downloaded archive'
+    }
+    Write-Host 'font pin matches the downloaded archive'
+} else {
+    Write-Host 'archive not present locally, pin not cross-checked'
+}
+
+# ---- access -------------------------------------------------------------------------
+$features = @($provision['features'])
+Write-Host "features: $(($features | ForEach-Object { $_.capability }) -join ', ')"
+$serverFeature = $features | Where-Object { [string]$_['capability'] -like 'OpenSSH.Server*' }
+if (-not $serverFeature) { throw 'OpenSSH.Server capability missing' }
+$serviceNames = @($serverFeature['services'] | ForEach-Object { [string]$_['name'] })
+Write-Host "services: $($serviceNames -join ', ')"
+foreach ($expected in @('sshd', 'ssh-agent')) {
+    if ($serviceNames -notcontains $expected) { throw "service $expected missing from OpenSSH feature" }
+}
+foreach ($service in @($serverFeature['services'])) {
+    if (-not $service['start']) { throw "service $($service['name']) has no start mode" }
+}
+
+$firewall = @($provision['firewall'])
+Write-Host "firewall: $(($firewall | ForEach-Object { "$($_.name):$($_.port)" }) -join ', ')"
+$ports = @($firewall | ForEach-Object { [string]$_['port'] })
+foreach ($port in @('22', '3389')) {
+    if ($ports -notcontains $port) { throw "firewall rule for port $port missing" }
+}
+
+$sudo = $provision['sudo']
+Write-Host "sudo: enabled=$($sudo['enabled']) mode=$($sudo['mode'])"
+if ($sudo['enabled'] -ne $true) { throw 'sudo should be enabled' }
+if (@('forceNewWindow', 'disableInput', 'normal') -notcontains [string]$sudo['mode']) {
+    throw "sudo mode '$($sudo['mode'])' is not one documented by Microsoft"
+}
+
+# ---- capability -> service -> shell ordering ---------------------------------------
+# Configure-Shell only sets DefaultShell when HKLM\SOFTWARE\OpenSSH exists, which requires the
+# SSH feature step to run first. That ordering is asserted here so a refactor cannot silently
+# reverse it.
+$firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
+$accessIndex = $firstBoot.IndexOf("Configure-Access.ps1'")
+$shellIndex = $firstBoot.IndexOf("Configure-Shell.ps1'")
+Write-Host "ordering: access at $accessIndex, shell at $shellIndex"
+if ($accessIndex -lt 0 -or $shellIndex -lt 0) { throw 'FirstBoot does not call both configuration scripts' }
+if ($accessIndex -gt $shellIndex) { throw 'access configuration must run before shell configuration' }
+
+Write-Host "`nALL FONT/ACCESS CHECKS PASSED"

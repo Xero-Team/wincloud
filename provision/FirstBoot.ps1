@@ -1,0 +1,354 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Runs on the target machine at first logon and applies everything that needs a live system.
+.DESCRIPTION
+    The build pipeline never boots Windows, so this is the only place where network-dependent work
+    happens: winget package installs and anything that must run against a running OS. Offline
+    installers are already embedded in the image by the build, so they install without a network.
+
+    winget is bootstrapped rather than assumed. On a freshly installed machine App Installer may
+    still be registering itself, its source collection may be empty, and the packaged winget can be
+    older than the manifests it is asked to resolve. All three are handled before any package
+    install is attempted.
+
+    Failures are logged and the run continues: aborting on the first hiccup would leave the machine
+    in an unknown state with a partial log. The completion marker only appears when every step
+    succeeded.
+#>
+[CmdletBinding()]
+param(
+    [string]$ConfigPath = 'C:\Windows\Setup\Provision\provision.json',
+    [string]$PayloadDir = 'C:\Windows\Setup\Provision\payload',
+    [string]$LogPath = 'C:\Windows\Logs\Provision.log',
+    [string]$DoneMarker = 'C:\Windows\Setup\Provision\provision.done',
+    [int]$WingetRetries = 3,
+    [int]$WingetWaitSeconds = 600
+)
+
+$ErrorActionPreference = 'Continue'
+$failures = New-Object System.Collections.ArrayList
+
+# Exit codes that mean "installed, reboot pending" rather than failure.
+$successExitCodes = @(0, 1641, 3010)
+
+function Write-ProvisionLog {
+    param([string]$Message)
+    $line = '{0} {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Message
+    Write-Host $line
+    Add-Content -LiteralPath $LogPath -Value $line -Encoding utf8
+}
+
+function Resolve-Winget {
+    $command = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    foreach ($candidate in @(
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'),
+            'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\winget.exe'
+        )) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
+}
+
+function Invoke-Winget {
+    param(
+        [Parameter(Mandatory)][string]$Winget,
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [switch]$IgnoreFailure
+    )
+    Write-ProvisionLog "winget $($Arguments -join ' ')"
+    $output = & $Winget @Arguments 2>&1
+    $code = $LASTEXITCODE
+    $output | ForEach-Object { Write-ProvisionLog "  $_" }
+    if ($code -ne 0 -and -not $IgnoreFailure) {
+        throw "winget exited with code $code"
+    }
+    return $code
+}
+
+<#
+    App Installer registers its package the first time a user logs on, so winget can be missing for
+    a few minutes after OOBE. Polling is cheaper than a failed build assumption.
+#>
+function Initialize-Winget {
+    param([int]$WaitSeconds)
+
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    $winget = $null
+    while (-not $winget -and (Get-Date) -lt $deadline) {
+        $winget = Resolve-Winget
+        if (-not $winget) {
+            Write-ProvisionLog 'winget not available yet, waiting'
+            Start-Sleep -Seconds 15
+        }
+    }
+    if (-not $winget) {
+        Write-ProvisionLog "winget still unavailable after $WaitSeconds seconds"
+        return $null
+    }
+
+    Write-ProvisionLog "winget: $winget"
+    Write-ProvisionLog "winget version: $((& $winget --version 2>&1) -join ' ')"
+
+    # Source metadata is refreshed on a schedule; a fresh image has never done it.
+    Invoke-Winget -Winget $winget -Arguments @('source', 'update', '--disable-interactivity') -IgnoreFailure | Out-Null
+
+    $sources = & $winget source list --disable-interactivity 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not ($sources -match 'winget')) {
+        # A reset is the documented recovery for a corrupt or empty source collection.
+        Write-ProvisionLog 'winget sources look broken, resetting'
+        Invoke-Winget -Winget $winget -Arguments @('source', 'reset', '--force', '--disable-interactivity') -IgnoreFailure | Out-Null
+        Invoke-Winget -Winget $winget -Arguments @('source', 'update', '--disable-interactivity') -IgnoreFailure | Out-Null
+    }
+
+    # The winget shipped in the image is whatever Microsoft bundled at RTM; package manifests move on.
+    Invoke-Winget -Winget $winget -Arguments @(
+        'upgrade', '--id', 'Microsoft.AppInstaller', '--exact', '--silent', '--include-unknown',
+        '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
+    ) -IgnoreFailure | Out-Null
+
+    # Settings are read from LocalState on every invocation, so writing the file is enough.
+    $settingsPath = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\settings.json'
+    if (Test-Path -LiteralPath (Split-Path -Parent $settingsPath)) {
+        $settings = [ordered]@{
+            '$schema'        = 'https://aka.ms/winget-settings.schema.json'
+            source           = @{ autoUpdateIntervalInMinutes = 5 }
+            installBehavior  = @{ disableInstallNotes = $true }
+            network          = @{ downloader = 'default' }
+            telemetry        = @{ disable = $true }
+            interactivity    = @{ disable = $true }
+            logging          = @{ level = 'verbose' }
+        }
+        ($settings | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $settingsPath -Encoding utf8
+        Write-ProvisionLog "winget settings written: $settingsPath"
+    } else {
+        Write-ProvisionLog 'App Installer LocalState missing, settings not written'
+    }
+
+    return $winget
+}
+
+New-Item -ItemType Directory -Path (Split-Path -Parent $LogPath) -Force | Out-Null
+New-Item -ItemType Directory -Path (Split-Path -Parent $DoneMarker) -Force | Out-Null
+
+Write-ProvisionLog '=== wincloud provisioning start ==='
+Write-ProvisionLog "config: $ConfigPath"
+
+if (Test-Path -LiteralPath $DoneMarker) {
+    Write-ProvisionLog 'completion marker exists, nothing to do'
+    exit 0
+}
+if (-not (Test-Path -LiteralPath $ConfigPath)) {
+    Write-ProvisionLog "config not found, nothing to do: $ConfigPath"
+    exit 1
+}
+
+$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+
+# ---- online registry ---------------------------------------------------------------
+foreach ($entry in @($config.registry)) {
+    if (-not $entry) { continue }
+    try {
+        $path = [string]$entry.key
+        $type = if ($entry.type) { [string]$entry.type } else { 'dword' }
+        if ($entry.name) {
+            New-ItemProperty -Path $path -Name ([string]$entry.name) -Value $entry.value -PropertyType $type -Force | Out-Null
+        } else {
+            Set-ItemProperty -Path $path -Name '(default)' -Value $entry.value -Force | Out-Null
+        }
+        Write-ProvisionLog "registry set: $path\$($entry.name)"
+    } catch {
+        Write-ProvisionLog "registry failed: $($entry.name) - $($_.Exception.Message)"
+        [void]$failures.Add("registry:$($entry.name)")
+    }
+}
+
+# ---- winget ------------------------------------------------------------------------
+$wingetPackages = @($config.winget | Where-Object { $_ })
+$winget = $null
+if ($wingetPackages.Count -gt 0) {
+    $winget = Initialize-Winget -WaitSeconds $WingetWaitSeconds
+    if (-not $winget) {
+        foreach ($package in $wingetPackages) { [void]$failures.Add("winget:$package") }
+    }
+}
+
+foreach ($package in $wingetPackages) {
+    if (-not $winget) { break }
+    $installed = $false
+    for ($attempt = 1; $attempt -le $WingetRetries -and -not $installed; $attempt++) {
+        Write-ProvisionLog "winget install $package (attempt $attempt/$WingetRetries)"
+        $output = & $winget install --id $package --exact --silent --disable-interactivity `
+            --accept-package-agreements --accept-source-agreements 2>&1
+        $code = $LASTEXITCODE
+        $output | ForEach-Object { Write-ProvisionLog "  $_" }
+        if ($code -eq 0) {
+            $installed = $true
+        } elseif (@($output) -match 'already installed|No applicable update found|No available upgrade found') {
+            Write-ProvisionLog '  already present'
+            $installed = $true
+        } else {
+            Start-Sleep -Seconds (10 * $attempt)
+        }
+    }
+    if (-not $installed) {
+        Write-ProvisionLog "winget failed: $package"
+        [void]$failures.Add("winget:$package")
+    }
+}
+
+# ---- offline installers ------------------------------------------------------------
+# These are embedded in the image, so they install with no network access.
+foreach ($item in @($config.offline)) {
+    if (-not $item) { continue }
+    # run:false entries are shipped for later use (RAMMap is driven by a scheduled task), not
+    # executed at first logon.
+    if ($item.run -eq $false) {
+        Write-ProvisionLog "payload staged for later use, not executed: $($item.name)"
+        continue
+    }
+    $label = if ($item.name) { [string]$item.name } else { [string]$item.path }
+    try {
+        $file = [string]$item.path
+        if (-not (Test-Path -LiteralPath $file)) { throw "installer missing: $file" }
+
+        if ($item.sha256) {
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne ([string]$item.sha256).ToLowerInvariant()) {
+                throw "hash mismatch (expected $($item.sha256), got $actual)"
+            }
+            Write-ProvisionLog "hash verified: $file"
+        }
+
+        $arguments = @($item.args)
+        Write-ProvisionLog "install $label : $file $($arguments -join ' ')"
+        $process = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru -NoNewWindow
+        if ($successExitCodes -notcontains $process.ExitCode) {
+            throw "exit code $($process.ExitCode)"
+        }
+        if ($process.ExitCode -ne 0) {
+            Write-ProvisionLog "  exit $($process.ExitCode) means reboot pending, treated as success"
+        }
+        Write-ProvisionLog "installed: $label"
+    } catch {
+        Write-ProvisionLog "offline install failed: $label - $($_.Exception.Message)"
+        [void]$failures.Add("offline:$label")
+    }
+}
+
+# ---- remote access and privilege escalation -----------------------------------------
+# Before the shell step: OpenSSH Server creates HKLM\SOFTWARE\OpenSSH, which Configure-Shell
+# writes DefaultShell into.
+$accessScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Access.ps1'
+if ((Test-Path -LiteralPath $accessScript) -and ($config.features -or $config.sudo)) {
+    Write-ProvisionLog '--- access configuration ---'
+    try {
+        & $accessScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'access configuration reported failures, see log above'
+            [void]$failures.Add('access')
+        }
+    } catch {
+        Write-ProvisionLog "access configuration threw: $($_.Exception.Message)"
+        [void]$failures.Add('access')
+    }
+}
+
+# ---- shell, prompt and git defaults -------------------------------------------------
+# Runs after the packages above so pwsh, coreutils, oh-my-posh and git exist on disk.
+$configureScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Shell.ps1'
+if ((Test-Path -LiteralPath $configureScript) -and $config.shell) {
+    Write-ProvisionLog '--- shell configuration ---'
+    try {
+        & $configureScript -ConfigPath $ConfigPath -PayloadDir $PayloadDir -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'shell configuration reported failures, see log above'
+            [void]$failures.Add('shell')
+        }
+    } catch {
+        Write-ProvisionLog "shell configuration threw: $($_.Exception.Message)"
+        [void]$failures.Add('shell')
+    }
+} elseif (-not $config.shell) {
+    Write-ProvisionLog 'no shell section configured, skipping'
+}
+
+# ---- PowerToys ----------------------------------------------------------------------
+# After the winget step: the DSC binary lives in the installed package.
+$powerToysScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-PowerToys.ps1'
+if ((Test-Path -LiteralPath $powerToysScript) -and $config.powerToys) {
+    Write-ProvisionLog '--- PowerToys configuration ---'
+    try {
+        & $powerToysScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'PowerToys configuration reported failures, see log above'
+            [void]$failures.Add('powertoys')
+        }
+    } catch {
+        Write-ProvisionLog "PowerToys configuration threw: $($_.Exception.Message)"
+        [void]$failures.Add('powertoys')
+    }
+}
+
+# ---- memory -------------------------------------------------------------------------
+$memoryScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Memory.ps1'
+if ((Test-Path -LiteralPath $memoryScript) -and $config.memory) {
+    Write-ProvisionLog '--- memory configuration ---'
+    try {
+        & $memoryScript -ConfigPath $ConfigPath -PayloadDir $PayloadDir -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'memory configuration reported failures, see log above'
+            [void]$failures.Add('memory')
+        }
+    } catch {
+        Write-ProvisionLog "memory configuration threw: $($_.Exception.Message)"
+        [void]$failures.Add('memory')
+    }
+}
+
+# ---- network stack tuning -----------------------------------------------------------
+# Last before the free-form commands: the per-adapter Nagle flags need live interfaces, which
+# only exist once the machine has booted.
+$networkScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Network.ps1'
+if ((Test-Path -LiteralPath $networkScript) -and $config.network) {
+    Write-ProvisionLog '--- network configuration ---'
+    try {
+        & $networkScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'network configuration reported failures, see log above'
+            [void]$failures.Add('network')
+        }
+    } catch {
+        Write-ProvisionLog "network configuration threw: $($_.Exception.Message)"
+        [void]$failures.Add('network')
+    }
+}
+
+# ---- commands ----------------------------------------------------------------------
+foreach ($command in @($config.commands)) {
+    if (-not $command) { continue }
+    Write-ProvisionLog "command: $command"
+    try {
+        & cmd.exe /c $command 2>&1 | ForEach-Object { Write-ProvisionLog "  $_" }
+        if ($LASTEXITCODE -ne 0) {
+            Write-ProvisionLog "  non-zero exit: $LASTEXITCODE"
+            [void]$failures.Add("command:$command")
+        }
+    } catch {
+        Write-ProvisionLog "command failed: $command - $($_.Exception.Message)"
+        [void]$failures.Add("command:$command")
+    }
+}
+
+# ---- completion --------------------------------------------------------------------
+if ($failures.Count -eq 0) {
+    Set-Content -LiteralPath $DoneMarker -Value ((Get-Date).ToString('o')) -Encoding utf8
+    Write-ProvisionLog '=== provisioning complete ==='
+    exit 0
+}
+
+Write-ProvisionLog "=== provisioning finished with $($failures.Count) failure(s) ==="
+foreach ($failure in $failures) { Write-ProvisionLog "  failed: $failure" }
+Write-ProvisionLog 'marker not written; rerun this script to retry'
+exit 1

@@ -1,0 +1,98 @@
+# Local harness for provision/Configure-Shell.ps1 pure logic and the shell preset section.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$repo = Split-Path -Parent $PSScriptRoot
+Import-Module (Join-Path $repo 'scripts/lib/Common.psm1') -Force
+
+# Pull the real function out of the script instead of re-implementing it.
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $repo 'provision/Configure-Shell.ps1'), [ref]$null, [ref]$null)
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if ($fn.Name -eq 'ConvertFrom-Jsonc') { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
+
+# ---- JSONC sanitizer ---------------------------------------------------------------
+$jsonc = @'
+{
+    // This is the shape Windows Terminal ships.
+    "$help": "https://aka.ms/terminal-documentation",
+    "defaultProfile": "{11111111-1111-1111-1111-111111111111}",
+    /* block comment
+       spanning lines */
+    "profiles": {
+        "list": [
+            {
+                "guid": "{11111111-1111-1111-1111-111111111111}",
+                "name": "Windows PowerShell", // inline comment
+                "commandline": "powershell.exe",
+            },
+            {
+                "guid": "{22222222-2222-2222-2222-222222222222}",
+                "name": "PowerShell 7",
+                "commandline": "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+            },
+        ]
+    },
+    "schemes": [],
+}
+'@
+
+$parsed = ConvertFrom-Jsonc -Text $jsonc
+Write-Host "defaultProfile: $($parsed.defaultProfile)"
+Write-Host "profiles: $(@($parsed.profiles.list).Count)"
+Write-Host "help url survived: $($parsed.'$help')"
+
+if ($parsed.'$help' -ne 'https://aka.ms/terminal-documentation') { throw 'comment stripper damaged a URL literal' }
+if (@($parsed.profiles.list).Count -ne 2) { throw 'trailing-comma removal broke the profiles array' }
+if ($parsed.profiles.list[1].commandline -ne 'C:\Program Files\PowerShell\7\pwsh.exe') {
+    throw 'backslash escaping in the path was altered'
+}
+if ($parsed.defaultProfile -ne '{11111111-1111-1111-1111-111111111111}') { throw 'defaultProfile lost' }
+
+# A string containing "//" must not be treated as a comment start.
+$edge = @'
+{ "path": "C://temp//x", "n": 1 }
+'@
+$edgeParsed = ConvertFrom-Jsonc -Text $edge
+if ($edgeParsed.path -ne 'C://temp//x') { throw 'double slash inside a string was stripped' }
+Write-Host 'JSONC sanitizer OK'
+
+# ---- git defaults iteration ---------------------------------------------------------
+# Configure-Shell reads provision.json, so the git section arrives as a PSCustomObject whose
+# property names contain dots. This is how the loop resolves them.
+$json = @'
+{"git":{"init.defaultBranch":"main","core.autocrlf":"false","credential.helper":"manager"}}
+'@
+$gitSection = ($json | ConvertFrom-Json).git
+$pairs = @()
+foreach ($key in @($gitSection.PSObject.Properties.Name)) {
+    $pairs += ('{0}={1}' -f $key, [string]$gitSection.$key)
+}
+Write-Host "git keys: $($pairs -join ' ')"
+if ($pairs -notcontains 'init.defaultBranch=main') { throw 'dot-named key not resolved' }
+if ($pairs -notcontains 'core.autocrlf=false') { throw 'boolean-ish value not stringified' }
+
+# ---- preset shell section -----------------------------------------------------------
+$preset = Read-Preset -Path (Join-Path $repo 'presets/pro.yaml')
+$shell = $preset['provision']['shell']
+Write-Host "defaultShell: $($shell['defaultShell'])"
+Write-Host "omp theme:    $($shell['ohMyPosh']['theme'])"
+$gitKeys = @($shell['git'].Keys)
+Write-Host "git defaults: $($gitKeys -join ', ')"
+if ($shell['defaultShell'] -ne 'pwsh') { throw 'defaultShell is not pwsh' }
+if ($gitKeys.Count -eq 0) { throw 'git defaults missing from preset' }
+if ($gitKeys -notcontains 'core.autocrlf') { throw 'expected git default missing' }
+foreach ($key in $gitKeys) {
+    if ($shell['git'][$key] -isnot [string]) { throw "git default '$key' is not a string: $($shell['git'][$key].GetType())" }
+}
+
+# ---- winget ordering ----------------------------------------------------------------
+$winget = @($preset['provision']['winget'])
+Write-Host "winget order: $($winget -join ' -> ')"
+if ($winget[0] -ne 'Microsoft.PowerShell') { throw 'PowerShell must be installed first: coreutils needs pwsh 7.4+' }
+foreach ($required in @('Microsoft.Coreutils', 'Git.Git', 'JanDeDobbeleer.OhMyPosh')) {
+    if ($winget -notcontains $required) { throw "missing winget package: $required" }
+}
+
+Write-Host "`nALL SHELL CHECKS PASSED"

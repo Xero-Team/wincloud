@@ -1,0 +1,162 @@
+name: build-image
+
+# 手动构建用 workflow_dispatch；每月 1 日跑一次以跟进微软月度补丁介质。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Fido -Win（例如 11）'
+        default: '11'
+      release:
+        description: 'Fido -Rel（Latest 或具体版本，例如 24H2）'
+        default: 'Latest'
+      edition:
+        description: 'Fido -Ed'
+        default: 'Pro'
+      language:
+        description: 'Fido -Lang'
+        default: 'English'
+      preset:
+        description: 'presets/ 下的 preset 名（不带 .yaml）'
+        default: 'pro'
+      runner:
+        description: 'Runner 标签'
+        default: 'windows-2025'
+      adminUser:
+        description: '无人值守安装创建的本地管理员账号'
+        default: 'admin'
+      componentCleanup:
+        description: '服务完成后执行 /ResetBase（更小、更慢、不可回滚已安装更新）'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 3 1 * *'
+
+permissions:
+  contents: write
+
+env:
+  BUILD_ROOT: C:\winbuild
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'windows-2025' }}
+    timeout-minutes: 240
+
+    env:
+      WCB_VERSION: ${{ inputs.version || '11' }}
+      WCB_RELEASE: ${{ inputs.release || 'Latest' }}
+      WCB_EDITION: ${{ inputs.edition || 'Pro' }}
+      WCB_LANGUAGE: ${{ inputs.language || 'English' }}
+      WCB_PRESET: ${{ inputs.preset || 'pro' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight
+        shell: pwsh
+        run: |
+          Install-Module powershell-yaml -RequiredVersion 0.4.7 -Scope CurrentUser -Force
+          ./scripts/00-preflight.ps1 -BuildRoot $env:BUILD_ROOT
+
+      # oscdimg 只随 ADK Deployment Tools 分发，Windows SDK 里没有。
+      - name: Install ADK deployment tools
+        shell: pwsh
+        run: choco install windows-adk-deploy -y --no-progress
+
+      - name: Resolve and download source ISO
+        shell: pwsh
+        env:
+          SOURCE_ISO_URL: ${{ vars.SOURCE_ISO_URL }}
+          SOURCE_ISO_SHA256: ${{ vars.SOURCE_ISO_SHA256 }}
+        run: |
+          $params = @{
+            BuildRoot  = $env:BUILD_ROOT
+            Version    = $env:WCB_VERSION
+            Release    = $env:WCB_RELEASE
+            Edition    = $env:WCB_EDITION
+            Language   = $env:WCB_LANGUAGE
+            SourceIsoUrl    = $env:SOURCE_ISO_URL
+            SourceIsoSha256 = $env:SOURCE_ISO_SHA256
+          }
+          ./scripts/01-fetch-source.ps1 @params
+
+      - name: Expand media
+        shell: pwsh
+        run: ./scripts/02-expand-media.ps1 -BuildRoot $env:BUILD_ROOT
+
+      - name: Select edition
+        shell: pwsh
+        run: ./scripts/03-select-edition.ps1 -BuildRoot $env:BUILD_ROOT -Edition $env:WCB_EDITION
+
+      - name: Service image
+        shell: pwsh
+        run: |
+          $params = @{
+            BuildRoot = $env:BUILD_ROOT
+            PresetPath = (Join-Path $env:GITHUB_WORKSPACE "presets\$env:WCB_PRESET.yaml")
+          }
+          if ('${{ inputs.componentCleanup }}' -eq 'true') { $params.ComponentCleanup = $true }
+          ./scripts/04-service-image.ps1 @params
+
+      - name: Inject answer file
+        shell: pwsh
+        env:
+          ADMIN_PASSWORD: ${{ secrets.VM_ADMIN_PASSWORD }}
+          ADMIN_USER: ${{ inputs.adminUser || 'admin' }}
+        run: |
+          if (-not $env:ADMIN_PASSWORD) { throw 'secret VM_ADMIN_PASSWORD is not set' }
+          $params = @{
+            BuildRoot     = $env:BUILD_ROOT
+            AdminUser     = $env:ADMIN_USER
+            AdminPassword = $env:ADMIN_PASSWORD
+          }
+          # 语言与 setup UI 语言跟随 ISO 语言，两者不一致会让 OOBE 用错误区域设置收尾。
+          $locale = if ($env:WCB_LANGUAGE -match 'Chinese') { 'zh-CN' } else { 'en-US' }
+          $params.InputLocale = $locale
+          $params.UiLanguage = $locale
+          ./scripts/05-inject-unattend.ps1 @params
+
+      - name: Pack ISO
+        shell: pwsh
+        run: |
+          $name = "Windows-$($env:WCB_EDITION)-$($env:WCB_RELEASE)-$($env:WCB_LANGUAGE)-$($env:WCB_PRESET).iso"
+          ./scripts/06-pack-iso.ps1 -BuildRoot $env:BUILD_ROOT -OutputName $name
+
+      - name: Verify
+        shell: pwsh
+        run: ./scripts/07-verify.ps1 -BuildRoot $env:BUILD_ROOT
+
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-report
+          path: |
+            ${{ env.BUILD_ROOT }}/report/
+            ${{ env.BUILD_ROOT }}/out/manifest.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      # Release 单文件上限 2 GB，镜像远大于此，切成 1900 MB 卷。
+      - name: Publish release
+        if: success()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $iso = Get-ChildItem (Join-Path $env:BUILD_ROOT 'out') -Filter *.iso | Select-Object -First 1
+          if (-not $iso) { throw 'no ISO produced' }
+
+          $partsDir = Join-Path $env:BUILD_ROOT 'parts'
+          New-Item -ItemType Directory -Path $partsDir -Force | Out-Null
+          & 'C:\Program Files\7-Zip\7z.exe' a -mx1 "-v1900m" (Join-Path $partsDir "$($iso.BaseName).iso.7z") $iso.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'volume split failed' }
+
+          $tag = "win11-$($env:WCB_RELEASE)-$((Get-Date).ToString('yyyy.MM.dd')).$($env:GITHUB_RUN_NUMBER)"
+          $assets = @(Get-ChildItem $partsDir -File | ForEach-Object { $_.FullName })
+          $assets += (Join-Path $env:BUILD_ROOT 'out\manifest.json')
+          $assets += (Join-Path $env:BUILD_ROOT 'report\report.md')
+
+          gh release create $tag @assets --title "Windows $($env:WCB_RELEASE) $($env:WCB_EDITION) ($(Get-Date).ToString('yyyy-MM-dd'))" --notes-file (Join-Path $env:BUILD_ROOT 'report\report.md')
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

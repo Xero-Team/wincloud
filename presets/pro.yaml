@@ -1,0 +1,594 @@
+# 声明式裁剪清单（preset）
+#
+# 只描述意图，不假设镜像里一定有这些东西：构建时逐条匹配镜像实际内容，命中结果写进
+# report/service.json 与 release 里的 manifest.json。no-match 的规则不会静默消失，
+# 会出现在报告里 —— 一份到处 no-match 的 preset 说明镜像布局变了，而不是"裁干净了"。
+#
+# appx 段：id 为精确匹配（镜像里的 DisplayName），match 为通配匹配。
+# 每条规则可选 enabled（默认 true）与 reason（写进报告，说明为什么保留/关闭）。
+
+name: pro
+description: 虚拟机内图形化办公/软件测试用的零售版 Win11 基线：裁剪预装、关 Defender 与 Update、无 WinRE
+
+# DISM 层面的镜像优化。这些在挂载会话内执行，属于"改镜像本身"而不是系统设置。
+image:
+  # /Cleanup-Image /StartComponentCleanup /ResetBase：删除被取代的更新组件。
+  # 代价是之后无法卸载已安装更新（镜像本来就是一次性的，可接受）。
+  resetBase: true
+  # 服务过镜像后重新导出：官方文档说明"修改镜像会留下额外资源文件，导出会去掉不再引用的部分"。
+  # 代价是几分钟和一次全量读写。
+  recompress: true
+  # /Optimize-Image /Boot：减少首次启动时的在线配置时间。文档要求它是应用到设备前对镜像的最后一个操作。
+  optimizeBoot: true
+  # 删除壁纸/锁屏/4K 素材。纯色桌面不需要它们，Windows 在文件缺失时回退到背景色。
+  removePaths:
+    - 'Windows\Web\Wallpaper'
+    - 'Windows\Web\4K'
+    - 'Windows\Web\Screen'
+  # 删除 WinRE（约 500 MB）。本镜像定位是虚拟机里的办公/测试环境，出问题直接重建，
+  # 不需要"重置此电脑"和自动修复。要恢复这项能力只能重装。
+  removeWinRE: true
+
+appx:
+  # --- 消费级预装与推荐内容 ---
+  - match: 'Microsoft.Bing*'            # 资讯/天气/财经，纯推荐内容
+  - match: 'Microsoft.MicrosoftOfficeHub'
+  - match: 'Microsoft.MicrosoftSolitaireCollection'
+  - match: 'Microsoft.MicrosoftStickyNotes'
+  - match: 'Microsoft.WindowsFeedbackHub'
+  - match: 'Microsoft.GetHelp'
+  - match: 'Microsoft.Getstarted'       # 提示
+  - match: 'Microsoft.People'
+  - match: 'Microsoft.Todos'
+  - match: 'Microsoft.SkypeApp'
+  - match: 'Microsoft.YourPhone'        # 手机连接
+  - match: 'Microsoft.WindowsMaps'
+  - match: 'Microsoft.MixedReality.Portal'
+  - match: 'Microsoft.Microsoft3DViewer'
+  - match: 'Microsoft.ZuneMusic'        # 旧版 Media Player
+  - match: 'Microsoft.ZuneVideo'        # 电影和电视
+  - match: 'Microsoft.WindowsCommunicationsApps'   # 邮件与日历
+  - match: 'Microsoft.OutlookForWindows'
+
+  # --- 游戏 ---
+  - match: 'Microsoft.GamingApp'        # Xbox App
+  - match: 'Microsoft.XboxGamingOverlay'
+
+  # --- AI / 协作 ---
+  - match: '*Copilot*'
+  - match: 'MicrosoftTeams*'
+
+  # --- 商店 ---
+  # 移除后无法从 Store 装回任何应用，恢复路径变成 winget/choco。默认关闭。
+  - id: Microsoft.WindowsStore
+    enabled: false
+    reason: 移除后没有 GUI 应用商店，恢复只能靠 winget/choco
+
+  # --- Edge ---
+  # 本 preset 已关闭 Windows Update，所以"更新会把 Edge 装回来"这条不再适用；关掉它的代价是
+  # 部分系统组件回退到 WebView2/IE 模式的行为。需要时把 enabled 改 true。
+  - id: Microsoft.MicrosoftEdge.Stable
+    enabled: false
+    reason: 移除后部分组件的默认浏览器行为变化，需要时可打开
+
+  # --- OneDrive ---
+  - match: 'Microsoft.OneDrive*'
+    enabled: false
+    reason: 零售版里 OneDrive 是"按需预装"，移除收益小、首启提示变多
+
+features:
+  - name: Printing-XPSServices-Features
+  - name: WorkFolders-Client
+  - name: Internet-Explorer-Optional-amd64
+
+capabilities:
+  # 语言体验包按需保留；这里只移除明显用不到的可选组件
+  - name: Language.Basic~~~zh-CN~
+    enabled: false
+
+registry:
+  # 系统级：关闭休眠（省下与内存等大的 hiberfil.sys，也让无人值守的电源行为更可预测）
+  - hive: system
+    key: 'ControlSet001\Control\Power'
+    name: HibernateEnabled
+    type: dword
+    value: 0
+
+  # 系统级：开启 RDP，防火墙规则在首启脚本里放行
+  - hive: system
+    key: 'ControlSet001\Control\Terminal Server'
+    name: fDenyTSConnections
+    type: dword
+    value: 0
+  - hive: system
+    key: 'ControlSet001\Control\Terminal Server\WinStations\RDP-Tcp'
+    name: UserAuthentication
+    type: dword
+    value: 1
+
+  # 遥测
+  - hive: software
+    key: 'Policies\Microsoft\Windows\DataCollection'
+    name: AllowTelemetry
+    type: dword
+    value: 0
+
+  # 关闭消费级推荐内容（开始菜单推荐、静默装 App）
+  - hive: software
+    key: 'Policies\Microsoft\Windows\CloudContent'
+    name: DisableWindowsConsumerFeatures
+    type: dword
+    value: 1
+
+  # 新用户默认：显示文件扩展名（DEFAULT hive 是新用户配置模板）
+  - hive: default
+    key: 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: HideFileExt
+    type: dword
+    value: 0
+
+  # --- 开发机开荒：只保留有明确机制支撑的项 ---
+
+  # 长路径：git/npm/pip 的深层目录会撞 260 字符限制
+  - hive: system
+    key: 'ControlSet001\Control\FileSystem'
+    name: LongPathsEnabled
+    type: dword
+    value: 1
+
+  # 快速启动：会让"关机"变成半休眠，VM 里状态难复现（休眠本来已关）
+  - hive: system
+    key: 'ControlSet001\Control\Session Manager\Power'
+    name: HiberbootEnabled
+    type: dword
+    value: 0
+
+  # 传递优化 P2P：单机/虚拟机没有同网段的其它 Windows 可共享，纯占带宽和磁盘
+  - hive: software
+    key: 'Policies\Microsoft\Windows\DeliveryOptimization'
+    name: DODownloadMode
+    type: dword
+    value: 0
+
+  # CPU 电源节流：后台进程被降频会拖慢构建，关掉
+  - hive: system
+    key: 'ControlSet001\Control\Power\PowerThrottling'
+    name: PowerThrottlingOff
+    type: dword
+    value: 1
+
+  # 游戏栏/游戏录制：开发机用不上，且容易被 Win+G 误触
+  - hive: software
+    key: 'Policies\Microsoft\Windows\GameDVR'
+    name: AllowGameDVR
+    type: dword
+    value: 0
+
+  # 可选：SysMain（原 Superfetch）。虚拟机+SSD 上收益很小，但在机械盘或有大量文件读写的
+  # 机器上它是有用的预读机制。默认不动，需要时取消注释。
+  # - hive: system
+  #   key: 'ControlSet001\Services\SysMain'
+  #   name: Start
+  #   type: dword
+  #   value: 4
+
+  # --- 主题：深色模式 + 纯黑桌面（写进 DEFAULT hive，新用户默认生效） ---
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    name: AppsUseLightTheme
+    type: dword
+    value: 0
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    name: SystemUsesLightTheme
+    type: dword
+    value: 0
+  # 桌面背景色，RGB 三元组。壁纸文件已在 image.removePaths 里删掉，
+  # Windows 找不到壁纸就落到这个颜色上。
+  - hive: default
+    key: 'Control Panel\Colors'
+    name: Background
+    type: string
+    value: '0 0 0'
+
+  # --- 任务栏与资源管理器 ---
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: TaskbarDa
+    type: dword
+    value: 0
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: TaskbarMn
+    type: dword
+    value: 0
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: ShowTaskViewButton
+    type: dword
+    value: 0
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: ShowCopilotButton
+    type: dword
+    value: 0
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: ShowSyncProviderNotifications
+    type: dword
+    value: 0
+  # 文件资源管理器默认打开"此电脑"，不是"主页/推荐"
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: LaunchTo
+    type: dword
+    value: 1
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: ShowSecondsInSystemClock
+    type: dword
+    value: 1
+  # 锁屏上的 Spotlight 推荐内容
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+    name: RotatingLockScreenOverlayEnabled
+    type: dword
+    value: 0
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+    name: SubscribedContent-338387Enabled
+    type: dword
+    value: 0
+
+  # 鼠标：关掉指针精度增强（鼠标加速）。RDP 里这个尤其影响手感。
+  - hive: default
+    key: 'Control Panel\Mouse'
+    name: MouseSpeed
+    type: string
+    value: '0'
+  - hive: default
+    key: 'Control Panel\Mouse'
+    name: MouseThreshold1
+    type: string
+    value: '0'
+  - hive: default
+    key: 'Control Panel\Mouse'
+    name: MouseThreshold2
+    type: string
+    value: '0'
+
+  # --- 策略（SOFTWARE 层，对所有用户生效） ---
+  # 直接进桌面，不显示锁屏
+  - hive: software
+    key: 'Policies\Microsoft\Windows\Personalization'
+    name: NoLockScreen
+    type: dword
+    value: 1
+  # 开始菜单/设置里的 Spotlight 推荐
+  - hive: software
+    key: 'Policies\Microsoft\Windows\CloudContent'
+    name: DisableWindowsSpotlightFeatures
+    type: dword
+    value: 1
+  # 搜索框不返回网页结果（中文系统上尤其明显）
+  - hive: software
+    key: 'Policies\Microsoft\Windows\Windows Search'
+    name: DisableWebSearch
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows\Windows Search'
+    name: ConnectedSearchUseWeb
+    type: dword
+    value: 0
+  # 程序崩溃时不弹对话框，但仍写事件日志
+  - hive: software
+    key: 'Microsoft\Windows\Windows Error Reporting'
+    name: DontShowUI
+    type: dword
+    value: 1
+
+  # --- Defender 关闭（仅适用于一次性虚拟机；理由与恢复见 README） ---
+  # 策略层：关防间谍软件与实时保护
+  - hive: software
+    key: 'Policies\Microsoft\Windows Defender'
+    name: DisableAntiSpyware
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows Defender'
+    name: DisableAntiVirus
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows Defender\Real-Time Protection'
+    name: DisableRealtimeMonitoring
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows Defender\Real-Time Protection'
+    name: DisableBehaviorMonitoring
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows Defender\Real-Time Protection'
+    name: DisableIOAVProtection
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows Defender\Real-Time Protection'
+    name: DisableScriptScanning
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows Defender\Real-Time Protection'
+    name: DisableScanningNetworkFiles
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows Defender\Real-Time Protection'
+    name: DisableArchiveScanning
+    type: dword
+    value: 1
+  # 服务层：Start=4 是"已禁用"。离线改在服务首次启动之前生效，所以防篡改保护拦不到。
+  - hive: system
+    key: 'ControlSet001\Services\WinDefend'
+    name: Start
+    type: dword
+    value: 4
+  - hive: system
+    key: 'ControlSet001\Services\WdBoot'
+    name: Start
+    type: dword
+    value: 4
+  - hive: system
+    key: 'ControlSet001\Services\WdFilter'
+    name: Start
+    type: dword
+    value: 4
+  - hive: system
+    key: 'ControlSet001\Services\WdNisSvc'
+    name: Start
+    type: dword
+    value: 4
+  - hive: system
+    key: 'ControlSet001\Services\WdNisDrv'
+    name: Start
+    type: dword
+    value: 4
+  - hive: system
+    key: 'ControlSet001\Services\SecurityHealthService'
+    name: Start
+    type: dword
+    value: 4
+  # Mpssvc（Windows 防火墙）保持开启，Defender 与防火墙是两件事
+
+  # --- Windows Update 关闭 ---
+  # 代价：没有月度补丁、没有驱动更新、Store 应用与 Defender 定义也不再更新。
+  # 跟进新版本靠重建镜像（本流水线就是干这个的）。
+  - hive: software
+    key: 'Policies\Microsoft\Windows\WindowsUpdate\AU'
+    name: NoAutoUpdate
+    type: dword
+    value: 1
+  - hive: software
+    key: 'Policies\Microsoft\Windows\WindowsUpdate\AU'
+    name: AUOptions
+    type: dword
+    value: 2
+  - hive: software
+    key: 'Policies\Microsoft\Windows\WindowsUpdate\AU'
+    name: NoAutoRebootWithLoggedOnUsers
+    type: dword
+    value: 1
+  - hive: system
+    key: 'ControlSet001\Services\wuauserv'
+    name: Start
+    type: dword
+    value: 4
+  - hive: system
+    key: 'ControlSet001\Services\UsoSvc'
+    name: Start
+    type: dword
+    value: 4
+  # WaaSMedic 会把被改的更新组件修回去，一并禁用
+  - hive: system
+    key: 'ControlSet001\Services\WaaSMedicSvc'
+    name: Start
+    type: dword
+    value: 4
+
+  # --- 图形界面在 RDP 下的响应性 ---
+  # 关掉拖动整窗、菜单等待、任务栏动画、列表透明与阴影：这些都是每帧要重绘的东西，
+  # 通过 RDP 传就是带宽和延迟。
+  - hive: default
+    key: 'Control Panel\Desktop'
+    name: DragFullWindows
+    type: string
+    value: '0'
+  - hive: default
+    key: 'Control Panel\Desktop'
+    name: MenuShowDelay
+    type: string
+    value: '0'
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: TaskbarAnimations
+    type: dword
+    value: 0
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: ListviewAlphaSelect
+    type: dword
+    value: 0
+  - hive: default
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: ListviewShadow
+    type: dword
+    value: 0
+
+# 以下段落只在目标机首启时执行（CI 不启动虚拟机）。
+provision:
+  # winget 安装，需要目标机联网。顺序有意义：
+  #   PowerShell 先装 —— coreutils 的 PSReadLine 集成要求 pwsh 7.4+，oh-my-posh 只在 pwsh 里用
+  #   然后才是 coreutils / git / oh-my-posh
+  winget:
+    - Microsoft.PowerShell
+    - Microsoft.Coreutils
+    - Git.Git
+    - JanDeDobbeleer.OhMyPosh
+    - Microsoft.PowerToys
+    - Microsoft.VisualStudioCode
+    - 7zip.7zip
+
+  # 离线安装包：构建时下载并写进镜像，目标机首启安装时不需要联网。
+  # url 指向不可变发布时用 sha256 钉住；指向滚动别名时不钉，构建时实测哈希写进 manifest。
+  offline:
+    # VC++ 运行时。aka.ms/vc14 是滚动别名，跟随当前 VS 发布，因此不预置哈希。
+    # 需要 x86 运行时再追加一条 https://aka.ms/vc14/vc_redist.x86.exe。
+    - name: vcredist-x64
+      url: https://aka.ms/vc14/vc_redist.x64.exe
+      file: vc_redist.x64.exe
+      args: ['/install', '/quiet', '/norestart']
+
+    # MSYS2。用带日期的发布 tag（不可变），所以钉住哈希。
+    # 静默参数来自 msys2-installer 的文档：in --confirm-command --accept-messages --root <path>
+    - name: msys2
+      url: https://github.com/msys2/msys2-installer/releases/download/2026-09-27/msys2-x86_64-20260927.exe
+      file: msys2-x86_64-20260927.exe
+      sha256: 416d506c839a2da4bc184eeec8cbaaf1055ee698618228c62dfc4232a6970f0e
+      args: ['in', '--confirm-command', '--accept-messages', '--root', 'C:/msys64']
+
+    # RAMMap（Sysinternals）。从 zip 里只取 x64 那个 exe，run: false 表示首启不执行它，
+    # 它是给计划任务按需调用的。滚动下载地址，哈希构建时实测。
+    - name: rammap
+      url: https://download.sysinternals.com/files/RAMMap.zip
+      file: RAMMap.zip
+      extract: RAMMap64.exe
+      run: false
+
+  # 首启执行的命令，按顺序。
+  commands:
+    - 'powercfg /hibernate off'
+
+  # 远程访问与本地提权。首启执行，OpenSSH 的两个 capability 载荷在 Win11 镜像内自带，
+  # 不需要联网下载 FoD。
+  features:
+    - capability: OpenSSH.Server~~~~0.0.1.0
+      services:
+        - name: sshd
+          start: Automatic
+        - name: ssh-agent
+          start: Automatic
+    - capability: OpenSSH.Client~~~~0.0.1.0
+  # 显式建规则，不依赖 netsh 的 "remote desktop" 分组名 —— 那个名字随系统语言变化。
+  firewall:
+    - name: 'wincloud SSH'
+      port: 22
+    - name: 'wincloud RDP'
+      port: 3389
+  sudo:
+    enabled: true
+    # 取值来自官方文档的 sudo config --enable <mode>：forceNewWindow | disableInput | normal
+    # normal 就是 Linux 那种同窗口内联提权。微软明确提醒它和 disableInput 存在风险，
+    # 单用户开发机用 normal，多用户或对外暴露的机器应改成 disableInput 或 forceNewWindow。
+    mode: normal
+
+  # 系统字体。构建时下载解压、按字重挑出 TTF，随镜像分发；首启时装进系统字体目录。
+  fonts:
+    - name: 'Maple Mono NF'
+      face: 'Maple Mono NF'        # 取自 TTF name 表 family 字段，Terminal 的 font.face 必须精确匹配
+      url: https://github.com/subframe7536/maple-font/releases/download/v7.9/MapleMono-NF.zip
+      sha256: 59098b87c895d871635d37680e88000ae2b2b25b55428195b228ec589e35fb89
+      weights: ['Regular', 'Medium', 'SemiBold', 'Bold', 'Italic', 'BoldItalic']
+
+  # PowerToys：用官方 DSC 接口设置，不手写 settings.json。
+  # enabled 里的模块名与 PowerToys 内部一致；DSC 不认识的模块会被跳过并记日志。
+  powertoys:
+    enabled:
+      # 日用/开发真用得上的
+      AlwaysOnTop: true
+      FancyZones: true
+      PowerRename: true
+      PowerLauncher: true        # PowerToys Run（启动器）
+      PowerOCR: true             # Text Extractor
+      ColorPicker: true
+      FileLocksmith: true
+      Hosts: true
+      EnvironmentVariables: true
+      RegistryPreview: true
+      Peek: true
+      AdvancedPaste: true
+      FindMyMouse: true
+      KeyboardManager: true
+      ShortcutGuide: true
+      ImageResizer: true
+      # 常驻进程但不干活的，关掉省内存和键位冲突
+      Awake: false
+      ZoomIt: false
+      MouseWithoutBorders: false
+      VideoConferenceMute: false
+      MouseHighlighter: false
+      MouseJump: false
+      MousePointerCrosshairs: false
+      MeasureTool: false
+      CropAndLock: false
+      Workspaces: false
+      MouseButtonLock: false
+    # 通用设置。startup / run_elevated / autoDownloadUpdates 是 PowerToys 自己的键名
+    general:
+      startup: true
+      run_elevated: false        # 提权运行会让部分键位在普通窗口失效
+      autoDownloadUpdates: false # 镜像要保持可复现，更新走 winget
+
+  # 内存。分页文件与按需回收内存的工具。
+  memory:
+    pagefile:
+      # auto   = 交回系统托管
+      # fixed  = 用下面的 initialMb / maximumMb
+      # adaptive = 按目标机实际内存算（推荐，一个 ISO 适配不同规格的机器）
+      mode: adaptive
+      initialMb: 4096
+      maximumMb: 16384
+    reclaim:
+      enabled: true
+      intervalMinutes: 15
+      # 只有可用物理内存低于这个百分比才动 RAMMap。无脑定时清 standby list 会把文件缓存
+      # 一起扔掉，磁盘 IO 反而变差。
+      minFreePercent: 10
+      target: 'C:\Program Files\Sysinternals\RAMMap64.exe'
+
+  # 网络栈调优（首启执行，见 provision/Configure-Network.ps1）。
+  # 只做有机制解释的项，不做 autotuninglevel=disabled 那类"关掉自动调节"的玄学：
+  # 时间戳校验被关掉后高延迟链路反而可能变差，且本项目不依赖 RTTM。
+  network:
+    tcp:
+      # 关 TCP 时间戳：每包省 12 字节
+      timestamps: disabled
+      # 关接收窗口缩放启发式：微软服务器调优文档里的选项
+      heuristics: disabled
+    nagle:
+      # 按接口关 Nagle（TcpAckFrequency=1 / TCPNoDelay=1）：
+      # RDP 与办公套件的点击事件立即出包，代价是包数略增
+      enabled: true
+
+  # 系统默认 shell / 提示符 / git 基线。由 provision/Configure-Shell.ps1 在首启最后执行，
+  # 此时上面 winget 装的 pwsh / coreutils / oh-my-posh / git 已经在磁盘上。
+  shell:
+    defaultShell: pwsh
+    coreutils:
+      requirePwsh: true
+    ohMyPosh:
+      # 主题名到 C:\Program Files\oh-my-posh\themes 里找；给绝对路径也可以
+      theme: jandedobbeleer.omp.json
+    # 写进 git --system（C:\Program Files\Git\etc\gitconfig），对所有用户生效。
+    # 键名带点，值统一按字符串传给 git。
+    git:
+      init.defaultBranch: 'main'
+      core.autocrlf: 'false'
+      core.longpaths: 'true'
+      core.fscache: 'true'
+      core.symlinks: 'true'
+      credential.helper: 'manager'
+      http.sslBackend: 'schannel'
+      pull.rebase: 'false'

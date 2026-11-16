@@ -1,0 +1,609 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Services the offline image according to a declarative preset.
+.DESCRIPTION
+    Everything that changes the operating system happens in one mount session: provisioned
+    Appx packages, optional features, capabilities, offline registry hives and the provisioning
+    payload. Mounting costs minutes per pass, so splitting these into separate scripts would
+    only add wall-clock time.
+
+    Presets describe intent, not literal package names where that is fragile: each rule is
+    matched against what the image actually contains, and every rule is recorded as removed,
+    skipped or no-match. A rule that silently matches nothing would defeat the point of a
+    declarative list, so writes it to the report instead.
+
+    Registry edits target the offline hive files, which means system state is configured before
+    the machine ever boots. Online-only settings (firewall rules, service start states that are
+    written by their own components) belong in provision.FirstBoot instead.
+#>
+[CmdletBinding()]
+param(
+    [string]$BuildRoot = 'C:\winbuild',
+    [string]$PresetPath,
+    [string]$RepoRoot,
+    [switch]$ComponentCleanup
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'lib\Common.psm1') -Force
+Import-Module Dism -ErrorAction Stop
+
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
+if (-not $PresetPath) { $PresetPath = Join-Path $RepoRoot 'presets\pro.yaml' }
+
+$preset = Read-Preset -Path $PresetPath
+$imageConfig = if (Test-Key -Object $preset -Key 'image') { $preset['image'] } else { $null }
+$wimPath = Join-Path $BuildRoot 'media\sources\install.wim'
+$mountDir = Join-Path $BuildRoot 'mount'
+$reportDir = Join-Path $BuildRoot 'report'
+$stagingDir = Join-Path $BuildRoot 'provision-staging'
+$cacheDir = Join-Path $BuildRoot 'cache'
+
+Assert-Path -Path $wimPath -Label 'install.wim'
+New-Directory -Path $reportDir
+if (Test-Path -LiteralPath $mountDir) { Remove-Item -LiteralPath $mountDir -Recurse -Force }
+New-Directory -Path $mountDir
+
+$appxResults = New-Object System.Collections.ArrayList
+$featureResults = New-Object System.Collections.ArrayList
+$capabilityResults = New-Object System.Collections.ArrayList
+$registryResults = New-Object System.Collections.ArrayList
+$payloadResults = New-Object System.Collections.ArrayList
+$pruneResults = New-Object System.Collections.ArrayList
+
+function Add-Result {
+    param($List, [string]$Rule, [string]$Status, [string]$Detail = '')
+    [void]$List.Add([pscustomobject]@{ rule = $Rule; status = $Status; detail = $Detail })
+}
+
+function Get-Section {
+    param($Preset, [string]$Name)
+    $result = @()
+    if ((Test-Key -Object $Preset -Key $Name) -and $null -ne $Preset[$Name]) {
+        $result = @($Preset[$Name])
+    }
+    # Leading comma keeps a missing section an empty array instead of $null, so callers can
+    # rely on .Count without wrapping every call site.
+    return ,$result
+}
+
+<#
+    reg.exe reports success when the write was accepted, not when the value landed where the preset
+    intended. Reading it back is the only way to catch a value that reg.exe silently coerced or a
+    key path that was created but not populated.
+#>
+function ConvertFrom-RegQueryOutput {
+    param([string[]]$Lines = @())
+    # Columns are separated by exactly four spaces; the data column is last and may contain spaces.
+    foreach ($line in $Lines) {
+        $match = [regex]::Match($line, '^\s+(?<name>.+?)\s{4}(?<type>REG_[A-Z_]+)\s{4}(?<data>.*)$')
+        if ($match.Success) {
+            return [pscustomobject]@{
+                name = $match.Groups['name'].Value
+                type = $match.Groups['type'].Value
+                data = $match.Groups['data'].Value.Trim()
+            }
+        }
+    }
+    return $null
+}
+
+function Get-RegistryReadback {
+    param(
+        [Parameter(Mandatory)][string]$KeyPath,
+        [string]$ValueName = ''
+    )
+    $arguments = @('query', $KeyPath)
+    if ($ValueName) { $arguments += @('/v', $ValueName) } else { $arguments += '/ve' }
+    $run = Invoke-Native -FilePath 'reg.exe' -ArgumentList $arguments -AllowFailure
+    if ($run.ExitCode -ne 0) { return $null }
+    return ConvertFrom-RegQueryOutput -Lines $run.Output
+}
+
+function Compare-RegistryData {
+    param(
+        [Parameter(Mandatory)][string]$RegType,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Expected,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Actual
+    )
+    $parseNumber = {
+        param([string]$Text)
+        $trimmed = $Text.Trim()
+        if ($trimmed -match '^0[xX]([0-9a-fA-F]+)$') { return [Convert]::ToInt64($matches[1], 16) }
+        return [int64]$trimmed
+    }
+    switch ($RegType) {
+        { $_ -in @('REG_DWORD', 'REG_QWORD') } {
+            try {
+                $left = & $parseNumber $Expected
+                $right = & $parseNumber $Actual
+            } catch {
+                return [pscustomobject]@{ ok = $false; detail = "unparseable numeric value (actual '$Actual')" }
+            }
+            return [pscustomobject]@{ ok = ($left -eq $right); detail = "actual $Actual, expected $Expected" }
+        }
+        { $_ -in @('REG_SZ', 'REG_EXPAND_SZ') } {
+            $ok = ($Actual -ceq $Expected)
+            return [pscustomobject]@{ ok = $ok; detail = "actual '$Actual', expected '$Expected'" }
+        }
+        default {
+            # MULTI_SZ and BINARY are not represented canonically by reg query; presence and type
+            # match are what can be asserted, so say so rather than pretending otherwise.
+            return [pscustomobject]@{ ok = $true; detail = "type verified only ($RegType)" }
+        }
+    }
+}
+
+function Convert-RegType {
+    param([Parameter(Mandatory)][string]$Type)
+    switch ($Type.ToLowerInvariant()) {
+        'string' { return 'REG_SZ' }
+        'expandstring' { return 'REG_EXPAND_SZ' }
+        'dword' { return 'REG_DWORD' }
+        'qword' { return 'REG_QWORD' }
+        'multistring' { return 'REG_MULTI_SZ' }
+        'binary' { return 'REG_BINARY' }
+        default { throw "Unsupported registry type in preset: $Type" }
+    }
+}
+
+Write-Step "Preset: $PresetPath"
+
+# ---- payload staging ---------------------------------------------------------------
+# Downloads and hash checks happen before the image is mounted: a failed download should not
+# leave a serviced image half-applied behind a mount session that has to be discarded.
+Write-Step 'Staging provisioning payload'
+if (Test-Path -LiteralPath $stagingDir) { Remove-Item -LiteralPath $stagingDir -Recurse -Force }
+New-Directory -Path $stagingDir
+Copy-Item -Path (Join-Path $RepoRoot 'provision\*.ps1') -Destination $stagingDir -Force
+
+$provision = if (Test-Key -Object $preset -Key 'provision') { $preset['provision'] } else { $null }
+$payloadFiles = New-Object System.Collections.ArrayList
+$offlineEntries = New-Object System.Collections.ArrayList
+
+$offlineRules = @()
+if ($provision -and (Test-Key -Object $provision -Key 'offline')) { $offlineRules = @($provision['offline']) }
+
+foreach ($rule in $offlineRules) {
+    if (-not $rule) { continue }
+    if (-not (Test-Key -Object $rule -Key 'name')) {
+        throw "offline entry without a name: $($rule | ConvertTo-Json -Compress)"
+    }
+    $name = [string]$rule['name']
+    $pinnedSha = if (Test-Key -Object $rule -Key 'sha256') { [string]$rule['sha256'] } else { '' }
+    $stagedDir = Join-Path $stagingDir 'payload'
+
+    if (Test-Key -Object $rule -Key 'url') {
+        $url = [string]$rule['url']
+        $fileName = if (Test-Key -Object $rule -Key 'file') { [string]$rule['file'] } else { Split-Path -Leaf ([System.Uri]$url).AbsolutePath }
+        if (-not $fileName) { throw "cannot derive a file name for '$name', set 'file' explicitly" }
+        $staged = Join-Path $stagedDir $fileName
+        $download = Get-VerifiedDownload -Url $url -Path $staged -Sha256 $pinnedSha
+        $sha256 = $download.sha256
+        $sizeBytes = $download.sizeBytes
+        $origin = [pscustomobject]@{ kind = 'download'; url = $url; pinned = $download.pinned }
+        if (-not $download.pinned) {
+            Write-Note "payload '$name' comes from a rolling link, hash recorded at build time: $sha256"
+        }
+    } else {
+        if (-not (Test-Key -Object $rule -Key 'path')) { throw "offline entry '$name' needs either 'url' or 'path'" }
+        $relativePath = [string]$rule['path']
+        $sourcePath = Join-Path $RepoRoot $relativePath
+        Assert-Path -Path $sourcePath -Label "committed payload for $name"
+        $fileName = Split-Path -Leaf $sourcePath
+        $staged = Join-Path $stagedDir $fileName
+        New-Directory -Path $stagedDir
+        Copy-Item -LiteralPath $sourcePath -Destination $staged -Force
+        $sha256 = Get-Sha256 -Path $staged
+        if ($pinnedSha -and $sha256 -ne $pinnedSha.ToLowerInvariant()) {
+            throw "hash mismatch for committed payload '$name': expected $($pinnedSha.ToLowerInvariant()), got $sha256"
+        }
+        $sizeBytes = (Get-Item -LiteralPath $staged).Length
+        $origin = [pscustomobject]@{ kind = 'repo'; path = $relativePath }
+    }
+
+    # An entry can name a single member of the archive ('extract') instead of shipping the whole
+    # archive. RAMMap is the reason: 719 KB zip in, one 400 KB exe out.
+    $runEntry = $true
+    if (Test-Key -Object $rule -Key 'run') { $runEntry = [bool]$rule['run'] }
+    $payloadPath = "C:\Windows\Setup\Provision\payload\$fileName"
+
+    if (Test-Key -Object $rule -Key 'extract') {
+        $memberName = [string]$rule['extract']
+        $expandDir = Join-Path $cacheDir ('extract-' + ($name -replace '[^A-Za-z0-9]', ''))
+        if (Test-Path -LiteralPath $expandDir) { Remove-Item -LiteralPath $expandDir -Recurse -Force }
+        New-Directory -Path $cacheDir
+        Expand-Archive -LiteralPath $staged -DestinationPath $expandDir -Force
+        $member = Get-ChildItem -LiteralPath $expandDir -Recurse -File |
+            Where-Object { $_.Name -eq $memberName } | Select-Object -First 1
+        if (-not $member) { throw "archive '$fileName' does not contain '$memberName'" }
+        $toolsDir = Join-Path $stagedDir 'tools'
+        New-Directory -Path $toolsDir
+        $extracted = Join-Path $toolsDir $member.Name
+        Copy-Item -LiteralPath $member.FullName -Destination $extracted -Force
+        Remove-Item -LiteralPath $staged -Force
+        Write-Detail "extracted $memberName from $fileName"
+        $fileName = $member.Name
+        $sha256 = Get-Sha256 -Path $extracted
+        $sizeBytes = (Get-Item -LiteralPath $extracted).Length
+        $origin = [pscustomobject]@{ kind = 'download'; url = $url; pinned = $pinnedSha; member = $memberName }
+        $payloadPath = "C:\Windows\Setup\Provision\payload\tools\$fileName"
+    }
+
+    [void]$offlineEntries.Add([pscustomobject]@{
+        name      = $name
+        path      = $payloadPath
+        args      = @(if (Test-Key -Object $rule -Key 'args') { $rule['args'] } else { @() })
+        run       = $runEntry
+        sha256    = $sha256
+        sizeBytes = $sizeBytes
+        origin    = $origin
+    })
+    [void]$payloadFiles.Add([pscustomobject]@{
+        name = $name; file = $fileName; path = $payloadPath; sha256 = $sha256; sizeBytes = $sizeBytes; origin = $origin
+    })
+    Add-Result $payloadResults $fileName 'staged' "sha256=$sha256 run=$runEntry"
+    Write-Detail "staged: $fileName ($([math]::Round($sizeBytes / 1MB, 1)) MB) run=$runEntry"
+}
+
+# ---- fonts ---------------------------------------------------------------------------
+# Fonts ship as individual TTF files, not as the release archive: the archive is 21 MB for a
+# handful of usable weights, and shipping it would only be unpacked again at first logon.
+New-Directory -Path $cacheDir
+$fontRecords = New-Object System.Collections.ArrayList
+$fontRules = @()
+if ($provision -and (Test-Key -Object $provision -Key 'fonts')) { $fontRules = @($provision['fonts']) }
+
+foreach ($rule in $fontRules) {
+    if (-not $rule) { continue }
+    if (-not (Test-Key -Object $rule -Key 'name') -or -not (Test-Key -Object $rule -Key 'face')) {
+        throw "font entry needs both name and face: $($rule | ConvertTo-Json -Compress)"
+    }
+    $fontName = [string]$rule['name']
+    $face = [string]$rule['face']
+    $url = if (Test-Key -Object $rule -Key 'url') { [string]$rule['url'] } else { '' }
+    if (-not $url) { throw "font '$fontName' needs a url to fetch the archive" }
+    $pinnedSha = if (Test-Key -Object $rule -Key 'sha256') { [string]$rule['sha256'] } else { '' }
+    $weights = @(if (Test-Key -Object $rule -Key 'weights') { $rule['weights'] } else { @('Regular', 'Bold') })
+
+    $archiveName = Split-Path -Leaf ([System.Uri]$url).AbsolutePath
+    $archive = Get-VerifiedDownload -Url $url -Path (Join-Path $cacheDir $archiveName) -Sha256 $pinnedSha
+
+    $expanded = Join-Path $cacheDir ('extract-' + ($fontName -replace '[^A-Za-z0-9]', ''))
+    if (Test-Path -LiteralPath $expanded) { Remove-Item -LiteralPath $expanded -Recurse -Force }
+    Expand-Archive -LiteralPath $archive.path -DestinationPath $expanded -Force
+
+    $fontDir = Join-Path (Join-Path $stagingDir 'payload') 'fonts'
+    New-Directory -Path $fontDir
+    $copied = New-Object System.Collections.ArrayList
+
+    foreach ($weight in $weights) {
+        $pattern = '-' + [regex]::Escape([string]$weight) + '$'
+        $matched = @(Get-ChildItem -LiteralPath $expanded -Recurse -File -Filter '*.ttf' |
+            Where-Object { $_.BaseName -match $pattern })
+        if ($matched.Count -eq 0) {
+            Add-Result $payloadResults "$fontName/$weight" 'no-match' 'no ttf with that weight in the archive'
+            Write-Note "no-match (font weight): $fontName / $weight"
+            continue
+        }
+        foreach ($font in $matched) {
+            Copy-Item -LiteralPath $font.FullName -Destination $fontDir -Force
+            [void]$copied.Add($font.Name)
+            Add-Result $payloadResults $font.Name 'staged' "sha256=$(Get-Sha256 -Path $font.FullName)"
+            Write-Detail "staged font: $($font.Name) ($([math]::Round($font.Length / 1MB, 1)) MB)"
+        }
+    }
+
+    if ($copied.Count -eq 0) { throw "font '$fontName': none of the requested weights matched" }
+
+    # The archive carries an OFL licence; ship it next to the fonts rather than dropping it.
+    $licence = @(Get-ChildItem -LiteralPath $expanded -Recurse -File -Filter 'LICENSE*' | Select-Object -First 1)
+    if ($licence.Count -gt 0) {
+        Copy-Item -LiteralPath $licence[0].FullName -Destination (Join-Path $fontDir ('LICENSE-' + ($fontName -replace '[^A-Za-z0-9]', '') + '.txt')) -Force
+    }
+
+    [void]$fontRecords.Add([pscustomobject]@{
+        name   = $fontName
+        face   = $face
+        files  = @($copied)
+        origin = [pscustomobject]@{ kind = 'download'; url = $url; pinned = $archive.pinned }
+    })
+    Write-Detail "font ready: $fontName ($($copied.Count) files, face '$face')"
+}
+
+$provisionConfig = [pscustomobject]@{
+    winget   = @(if ($provision -and (Test-Key -Object $provision -Key 'winget')) { $provision['winget'] } else { @() })
+    offline  = @($offlineEntries)
+    registry = @(if ($provision -and (Test-Key -Object $provision -Key 'registry')) { $provision['registry'] } else { @() })
+    shell    = if ($provision -and (Test-Key -Object $provision -Key 'shell')) { $provision['shell'] } else { $null }
+    features = @(if ($provision -and (Test-Key -Object $provision -Key 'features')) { $provision['features'] } else { @() })
+    firewall = @(if ($provision -and (Test-Key -Object $provision -Key 'firewall')) { $provision['firewall'] } else { @() })
+    sudo     = if ($provision -and (Test-Key -Object $provision -Key 'sudo')) { $provision['sudo'] } else { $null }
+    fonts    = @($fontRecords)
+    powerToys = if ($provision -and (Test-Key -Object $provision -Key 'powertoys')) { $provision['powertoys'] } else { $null }
+    memory   = if ($provision -and (Test-Key -Object $provision -Key 'memory')) { $provision['memory'] } else { $null }
+    network  = if ($provision -and (Test-Key -Object $provision -Key 'network')) { $provision['network'] } else { $null }
+    commands = @(if ($provision -and (Test-Key -Object $provision -Key 'commands')) { $provision['commands'] } else { @() })
+}
+Write-JsonFile -Path (Join-Path $stagingDir 'provision.json') -InputObject $provisionConfig
+Write-Detail "provision.json: winget=$($provisionConfig.winget.Count) offline=$($offlineEntries.Count) fonts=$($fontRecords.Count) features=$($provisionConfig.features.Count) commands=$($provisionConfig.commands.Count)"
+
+Write-Step "Mounting $wimPath"
+$mounted = $false
+try {
+    Mount-WindowsImage -ImagePath $wimPath -Index 1 -Path $mountDir | Out-Null
+    $mounted = $true
+
+    # ---- provisioned Appx packages -------------------------------------------------
+    Write-Step 'Provisioned Appx packages'
+    $provisioned = @(Get-AppxProvisionedPackage -Path $mountDir)
+    Write-Detail "packages present in image: $($provisioned.Count)"
+
+    foreach ($rule in (Get-Section $preset 'appx')) {
+        $byId = Test-Key -Object $rule -Key 'id'
+        if (-not $byId -and -not (Test-Key -Object $rule -Key 'match')) {
+            throw "Appx rule needs either 'id' or 'match': $($rule | ConvertTo-Json -Compress)"
+        }
+        $selector = if ($byId) { [string]$rule['id'] } else { [string]$rule['match'] }
+        $enabled = $true
+        if (Test-Key -Object $rule -Key 'enabled') { $enabled = [bool]$rule['enabled'] }
+        $reason = if (Test-Key -Object $rule -Key 'reason') { [string]$rule['reason'] } else { '' }
+
+        if (-not $enabled) {
+            Add-Result $appxResults $selector 'skipped' $reason
+            Write-Detail "skipped (disabled in preset): $selector"
+            continue
+        }
+
+        $hits = @($provisioned | Where-Object {
+            if ($byId) { $_.DisplayName -eq $selector } else { $_.DisplayName -like $selector }
+        })
+        if ($hits.Count -eq 0) {
+            Add-Result $appxResults $selector 'no-match' 'no provisioned package matched'
+            Write-Note "no-match: $selector"
+            continue
+        }
+        foreach ($package in $hits) {
+            Remove-AppxProvisionedPackage -Path $mountDir -PackageName $package.PackageName | Out-Null
+            Add-Result $appxResults $selector 'removed' $package.PackageName
+            Write-Detail "removed: $($package.PackageName)"
+        }
+    }
+
+    # ---- optional features ---------------------------------------------------------
+    Write-Step 'Optional features'
+    foreach ($rule in (Get-Section $preset 'features')) {
+        $name = [string]$rule['name']
+        $targetState = if (Test-Key -Object $rule -Key 'state') { [string]$rule['state'] } else { 'Disabled' }
+        $feature = Get-WindowsOptionalFeature -Path $mountDir -FeatureName $name -ErrorAction SilentlyContinue
+        if (-not $feature) {
+            Add-Result $featureResults $name 'no-match' 'feature not present in image'
+            Write-Note "no-match (feature): $name"
+            continue
+        }
+        if ($feature.State -eq $targetState) {
+            Add-Result $featureResults $name 'unchanged' "already $targetState"
+            Write-Detail "unchanged: $name ($targetState)"
+            continue
+        }
+        Disable-WindowsOptionalFeature -Path $mountDir -FeatureName $name -Remove -NoRestart | Out-Null
+        Add-Result $featureResults $name 'disabled' "was $($feature.State)"
+        Write-Detail "disabled: $name"
+    }
+
+    # ---- capabilities --------------------------------------------------------------
+    Write-Step 'Capabilities'
+    $capabilityRules = Get-Section $preset 'capabilities'
+    if ($capabilityRules.Count -gt 0) {
+        $capabilities = @(Get-WindowsCapability -Path $mountDir)
+        foreach ($rule in $capabilityRules) {
+            $pattern = [string]$rule['name']
+            $hits = @($capabilities | Where-Object { $_.Name -like "$pattern*" })
+            if ($hits.Count -eq 0) {
+                Add-Result $capabilityResults $pattern 'no-match' 'no capability matched'
+                Write-Note "no-match (capability): $pattern"
+                continue
+            }
+            foreach ($capability in $hits) {
+                Remove-WindowsCapability -Path $mountDir -Name $capability.Name | Out-Null
+                Add-Result $capabilityResults $pattern 'removed' $capability.Name
+                Write-Detail "removed: $($capability.Name)"
+            }
+        }
+    } else {
+        Write-Detail 'no capability rules'
+    }
+
+    # ---- offline registry ----------------------------------------------------------
+    Write-Step 'Offline registry'
+    $hiveFiles = @{ software = 'SOFTWARE'; system = 'SYSTEM'; default = 'DEFAULT' }
+    $registryRules = Get-Section $preset 'registry'
+    if ($registryRules.Count -gt 0) {
+        foreach ($group in ($registryRules | Group-Object { ([string]$_['hive']).ToLowerInvariant() })) {
+            $hiveName = $group.Name
+            if (-not $hiveFiles.ContainsKey($hiveName)) {
+                throw "Unsupported hive '$hiveName' in preset, expected one of: $($hiveFiles.Keys -join ', ')"
+            }
+            $hiveKey = 'WCB_' + $hiveName.ToUpperInvariant()
+            $hiveFile = Join-Path $mountDir "Windows\System32\config\$($hiveFiles[$hiveName])"
+            Assert-Path -Path $hiveFile -Label "hive file ($hiveName)"
+
+            Invoke-Native -FilePath 'reg.exe' -ArgumentList @('load', "HKLM\$hiveKey", $hiveFile) | Out-Null
+            try {
+                foreach ($entry in $group.Group) {
+                    $key = [string]$entry['key']
+                    $regType = Convert-RegType -Type ([string]$entry['type'])
+                    $value = [string]$entry['value']
+                    $arguments = @('add', "HKLM\$hiveKey\$key")
+                    if (Test-Key -Object $entry -Key 'name') {
+                        $arguments += @('/v', [string]$entry['name'])
+                    } else {
+                        $arguments += '/ve'
+                    }
+                    $arguments += @('/t', $regType, '/d', $value, '/f')
+                    $run = Invoke-Native -FilePath 'reg.exe' -ArgumentList $arguments -AllowFailure
+                    $label = "$hiveName\$key" + $(if (Test-Key -Object $entry -Key 'name') { "\$($entry['name'])" } else { '' })
+                    if ($run.ExitCode -ne 0) {
+                        Add-Result $registryResults $label 'failed' ($run.Output -join ' ')
+                        Write-Note "failed: $label"
+                    } else {
+                        # A zero exit code only means reg.exe accepted the write. Read the value
+                        # back so a silently coerced or misplaced value cannot pass as applied.
+                        $valueName = if (Test-Key -Object $entry -Key 'name') { [string]$entry['name'] } else { '' }
+                        $readback = Get-RegistryReadback -KeyPath "HKLM\$hiveKey\$key" -ValueName $valueName
+                        if (-not $readback) {
+                            Add-Result $registryResults $label 'unverified' "written but not found on readback ($regType=$value)"
+                            Write-Note "unverified (missing on readback): $label"
+                        } else {
+                            $verdict = Compare-RegistryData -RegType $regType -Expected $value -Actual $readback.data
+                            if ($readback.type -ne $regType) {
+                                Add-Result $registryResults $label 'unverified' "type is $($readback.type), expected $regType"
+                                Write-Note "unverified (type mismatch): $label"
+                            } elseif (-not $verdict.ok) {
+                                Add-Result $registryResults $label 'unverified' $verdict.detail
+                                Write-Note "unverified (value mismatch): $label - $($verdict.detail)"
+                            } else {
+                                Add-Result $registryResults $label 'set' "$regType=$value"
+                                Write-Detail "set: $label = $value"
+                            }
+                        }
+                    }
+                }
+            } finally {
+                Invoke-Native -FilePath 'reg.exe' -ArgumentList @('unload', "HKLM\$hiveKey") -AllowFailure | Out-Null
+            }
+        }
+    } else {
+        Write-Detail 'no registry rules'
+    }
+
+    # ---- provisioning payload ------------------------------------------------------
+    Write-Step 'Embedding provisioning payload'
+    $payloadTarget = Join-Path $mountDir 'Windows\Setup\Provision'
+    New-Directory -Path $payloadTarget
+    Copy-Item -Path (Join-Path $stagingDir '*') -Destination $payloadTarget -Recurse -Force
+    foreach ($file in (Get-ChildItem -LiteralPath $payloadTarget -Recurse -File)) {
+        Add-Result $payloadResults $file.Name 'embedded' "sha256=$(Get-Sha256 -Path $file.FullName)"
+        Write-Detail "embedded: $($file.Name) ($(Get-SizeMb -Path $file.FullName) MB)"
+    }
+
+    # ---- image pruning (wallpapers, optional WinRE) --------------------------------
+    Write-Step 'Pruning media and optional payloads'
+    $removePaths = @()
+    if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'removePaths')) { $removePaths = @($imageConfig['removePaths']) }
+    $prunedBytes = 0
+    foreach ($relative in $removePaths) {
+        $target = Join-Path $mountDir $relative
+        if (-not (Test-Path -LiteralPath $target)) {
+            Add-Result $pruneResults $relative 'no-match' 'path not present in image'
+            Write-Note "no-match (prune): $relative"
+            continue
+        }
+        $sum = (Get-ChildItem -LiteralPath $target -Recurse -File -ErrorAction SilentlyContinue |
+            Measure-Object -Property Length -Sum).Sum
+        if (-not $sum) { $sum = 0 }
+        Remove-Item -LiteralPath $target -Recurse -Force
+        $prunedBytes += $sum
+        Add-Result $pruneResults $relative 'removed' "$([math]::Round($sum / 1MB, 1)) MB"
+        Write-Detail "removed: $relative ($([math]::Round($sum / 1MB, 1)) MB)"
+    }
+    Write-Detail "pruned total: $([math]::Round($prunedBytes / 1MB, 1)) MB"
+
+    if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'removeWinRE') -and [bool]$imageConfig['removeWinRE']) {
+        $winre = Join-Path $mountDir 'Windows\System32\Recovery\Winre.wim'
+        if (Test-Path -LiteralPath $winre) {
+            $winreMb = [math]::Round((Get-Item -LiteralPath $winre).Length / 1MB, 1)
+            Remove-Item -LiteralPath $winre -Force
+            Add-Result $pruneResults 'Windows\System32\Recovery\Winre.wim' 'removed' "$winreMb MB, reset this PC unavailable"
+            Write-Note "WinRE removed ($winreMb MB): 'Reset this PC' and automatic repair will not work"
+        } else {
+            Add-Result $pruneResults 'Windows\System32\Recovery\Winre.wim' 'no-match' 'not present'
+        }
+    }
+
+    # ---- component cleanup ---------------------------------------------------------
+    # ResetBase removes superseded components; the image is disposable, so the loss of
+    # update-uninstall is an accepted trade.
+    $resetBase = [bool]$ComponentCleanup
+    if (-not $resetBase -and $imageConfig -and (Test-Key -Object $imageConfig -Key 'resetBase')) {
+        $resetBase = [bool]$imageConfig['resetBase']
+    }
+    if ($resetBase) {
+        Write-Step 'Component cleanup (/StartComponentCleanup /ResetBase)'
+        $analysis = Invoke-Native -FilePath 'dism.exe' -ArgumentList @('/English', "/Image:$mountDir", '/Cleanup-Image', '/AnalyzeComponentStore') -AllowFailure
+        $analysis.Output | Where-Object { $_ -match 'Reclaimable|Actual Size|Backups|Recommend' } | ForEach-Object { Write-Detail $_ }
+        Invoke-Native -FilePath 'dism.exe' -ArgumentList @('/English', "/Image:$mountDir", '/Cleanup-Image', '/StartComponentCleanup', '/ResetBase') | Out-Null
+    } else {
+        Write-Detail 'component cleanup skipped (resetBase disabled)'
+    }
+
+    # ---- boot optimization ---------------------------------------------------------
+    # Documented as the last servicing action before the image is applied to a device; it
+    # reduces the online configuration work the OS does on first boot.
+    if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'optimizeBoot') -and [bool]$imageConfig['optimizeBoot']) {
+        Write-Step 'Optimizing image for first boot (/Optimize-Image /Boot)'
+        Invoke-Native -FilePath 'dism.exe' -ArgumentList @('/English', "/Image:$mountDir", '/Optimize-Image', '/Boot') | Out-Null
+    }
+
+    Write-Step 'Committing image'
+    Dismount-WindowsImage -Path $mountDir -Save | Out-Null
+    $mounted = $false
+} finally {
+    if ($mounted) {
+        Write-Note 'servicing failed, discarding mounted image'
+        Dismount-WindowsImage -Path $mountDir -Discard -ErrorAction SilentlyContinue | Out-Null
+    }
+    if (Test-Path -LiteralPath $mountDir) { Remove-Item -LiteralPath $mountDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# ---- recompress ---------------------------------------------------------------------
+# Documented behaviour: servicing leaves resource files behind that only a fresh export drops.
+# The cost is a full read/write of the image; the gain shows up in the ISO and every later clone.
+if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'recompress') -and [bool]$imageConfig['recompress']) {
+    Write-Step 'Recompressing image to drop orphaned resources'
+    $beforeBytes = (Get-Item -LiteralPath $wimPath).Length
+    $optimized = Join-Path (Split-Path -Parent $wimPath) 'install.optimized.wim'
+    if (Test-Path -LiteralPath $optimized) { Remove-Item -LiteralPath $optimized -Force }
+    Export-WindowsImage -SourceImagePath $wimPath -SourceIndex 1 -DestinationImagePath $optimized -CompressionType Max -CheckIntegrity
+    Remove-Item -LiteralPath $wimPath -Force
+    Move-Item -LiteralPath $optimized -Destination $wimPath -Force
+    $afterBytes = (Get-Item -LiteralPath $wimPath).Length
+    $savedMb = [math]::Round(($beforeBytes - $afterBytes) / 1MB, 1)
+    Write-Detail "recompressed: $([math]::Round($beforeBytes / 1MB, 1)) MB -> $([math]::Round($afterBytes / 1MB, 1)) MB (saved $savedMb MB)"
+} else {
+    Write-Detail 'recompression skipped (recompress disabled)'
+}
+
+Write-JsonFile -Path (Join-Path $reportDir 'service.json') -InputObject ([pscustomobject]@{
+    preset       = [pscustomobject]@{ file = (Split-Path -Leaf $PresetPath); sha256 = Get-Sha256 -Path $PresetPath }
+    appx         = @($appxResults)
+    features     = @($featureResults)
+    capabilities = @($capabilityResults)
+    registry     = @($registryResults)
+    payload      = @($payloadResults)
+    payloadFiles = @($payloadFiles)
+    fonts        = @($fontRecords)
+    pruned       = @($pruneResults)
+    image        = if ($imageConfig) { $imageConfig } else { $null }
+    wim          = [pscustomobject]@{ sizeBytes = (Get-Item -LiteralPath $wimPath).Length; sha256 = Get-Sha256 -Path $wimPath }
+    servicedAt   = (Get-Date).ToUniversalTime().ToString('o')
+})
+
+function Get-Count {
+    param($List, [string]$Status)
+    @($List | Where-Object { $_.status -eq $Status }).Count
+}
+
+Write-Step 'Servicing summary'
+Write-Detail "appx:       removed=$(Get-Count $appxResults 'removed') skipped=$(Get-Count $appxResults 'skipped') no-match=$(Get-Count $appxResults 'no-match')"
+Write-Detail "features:   changed=$(Get-Count $featureResults 'disabled') no-match=$(Get-Count $featureResults 'no-match')"
+Write-Detail "capability: removed=$(Get-Count $capabilityResults 'removed') no-match=$(Get-Count $capabilityResults 'no-match')"
+Write-Detail "registry:   set=$(Get-Count $registryResults 'set') unverified=$(Get-Count $registryResults 'unverified') failed=$(Get-Count $registryResults 'failed')"
+Write-Detail "wim size:   $(Get-SizeMb -Path $wimPath) MB"
+
+$noMatch = (Get-Count $appxResults 'no-match') + (Get-Count $capabilityResults 'no-match')
+if ($noMatch -gt 0) {
+    Write-Note "$noMatch rule(s) matched nothing. That is expected for rules kept for other editions; review report/service.json before shipping."
+}

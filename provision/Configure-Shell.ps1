@@ -1,0 +1,468 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Makes PowerShell 7 the default shell and wires up coreutils, oh-my-posh and system git defaults.
+.DESCRIPTION
+    Runs at first logon, after winget and the offline installers have put the binaries on disk.
+    Everything here is idempotent: the script is expected to be re-run after a failure, so each
+    change either replaces its own previous state or is a no-op.
+
+    "Default shell" is not a single setting on Windows, so all the places that decide it are set:
+
+      * machine PATH and App Paths, so pwsh resolves from Run, cmd and other programs
+      * OpenSSH Server DefaultShell, when the optional feature is present
+      * Windows Terminal defaultProfile, when Terminal is installed
+
+    PowerShell's alias table is deliberately left alone. coreutils ships as a multi-call binary and
+    its own documentation warns that shadowing the aliases breaks byte-stream piping; the binaries
+    are made reachable, not forced over the built-ins.
+#>
+[CmdletBinding()]
+param(
+    [string]$ConfigPath = 'C:\Windows\Setup\Provision\provision.json',
+    [string]$PayloadDir = 'C:\Windows\Setup\Provision\payload',
+    [string]$LogPath = 'C:\Windows\Logs\Provision.log'
+)
+
+$ErrorActionPreference = 'Continue'
+
+function Write-ConfigLog {
+    param([string]$Message)
+    $line = '{0} {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Message
+    Write-Host $line
+    Add-Content -LiteralPath $LogPath -Value $line -Encoding utf8
+}
+
+function Resolve-Executable {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [string[]]$Candidates = @()
+    )
+    $command = Get-Command $Name -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+    foreach ($candidate in $Candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    return $null
+}
+
+# Appends a directory to the machine PATH once. Prepending would let coreutils shadow
+# System32 utilities such as sort.exe and whoami.exe for every process on the box.
+function Add-MachinePathEntry {
+    param([Parameter(Mandatory)][string]$Directory)
+    $current = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $entries = @($current -split ';' | Where-Object { $_ })
+    if ($entries -contains $Directory) {
+        Write-ConfigLog "PATH already contains: $Directory"
+        return
+    }
+    $updated = (@($entries) + $Directory) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $updated, 'Machine')
+    $env:Path = "$env:Path;$Directory"
+    Write-ConfigLog "PATH appended: $Directory"
+}
+
+<#
+    Windows Terminal stores settings.json as JSONC: the file Microsoft ships is full of // comments.
+    ConvertFrom-Json rejects that, so comments and trailing commas are removed first, respecting
+    string literals so that a URL inside a profile does not get truncated.
+#>
+function ConvertFrom-Jsonc {
+    param([Parameter(Mandatory)][string]$Text)
+    $builder = New-Object System.Text.StringBuilder
+    $inString = $false
+    $escaped = $false
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $char = $Text[$i]
+        if ($inString) {
+            [void]$builder.Append($char)
+            if ($escaped) { $escaped = $false }
+            elseif ($char -eq '\') { $escaped = $true }
+            elseif ($char -eq '"') { $inString = $false }
+            continue
+        }
+        if ($char -eq '"') {
+            $inString = $true
+            [void]$builder.Append($char)
+            continue
+        }
+        if ($char -eq '/' -and $i + 1 -lt $Text.Length -and $Text[$i + 1] -eq '/') {
+            while ($i -lt $Text.Length -and $Text[$i] -ne "`n") { $i++ }
+            [void]$builder.Append("`n")
+            continue
+        }
+        if ($char -eq '/' -and $i + 1 -lt $Text.Length -and $Text[$i + 1] -eq '*') {
+            $i += 2
+            while ($i + 1 -lt $Text.Length -and -not ($Text[$i] -eq '*' -and $Text[$i + 1] -eq '/')) { $i++ }
+            $i++
+            continue
+        }
+        [void]$builder.Append($char)
+    }
+    # Trailing commas are legal in JSONC and illegal in JSON.
+    $withoutTrailingCommas = [regex]::Replace($builder.ToString(), ',(\s*[}\]])', '$1')
+    return ($withoutTrailingCommas | ConvertFrom-Json)
+}
+
+function Update-TerminalSettings {
+    param(
+        [Parameter(Mandatory)][string]$PwshPath,
+        [string]$FontFace = ''
+    )
+
+    $settingsPath = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
+    if (-not (Test-Path -LiteralPath $settingsPath)) {
+        Write-ConfigLog 'Windows Terminal settings not found, default profile and font left alone'
+        return
+    }
+    try {
+        $settings = ConvertFrom-Jsonc -Text (Get-Content -LiteralPath $settingsPath -Raw)
+    } catch {
+        Write-ConfigLog "Windows Terminal settings could not be parsed, left alone: $($_.Exception.Message)"
+        return
+    }
+
+    $existing = @($settings.profiles.list) | Where-Object { $_ -and $_.commandline -eq $PwshPath } | Select-Object -First 1
+    if ($existing) {
+        $guid = $existing.guid
+        Write-ConfigLog "Windows Terminal already has a pwsh profile: $guid"
+    } else {
+        $guid = '{' + [guid]::NewGuid().ToString() + '}'
+        $profile = [pscustomobject]@{
+            guid        = $guid
+            name        = 'PowerShell 7'
+            commandline = $PwshPath
+            hidden      = $false
+        }
+        if (-not $settings.profiles) {
+            $settings | Add-Member -NotePropertyName profiles -NotePropertyValue ([pscustomobject]@{ list = @($profile) })
+        } elseif (-not $settings.profiles.list) {
+            $settings.profiles | Add-Member -NotePropertyName list -NotePropertyValue @($profile) -Force
+        } else {
+            $settings.profiles.list = @($settings.profiles.list) + @($profile)
+        }
+        Write-ConfigLog "Windows Terminal profile added: $guid"
+    }
+
+    $settings | Add-Member -NotePropertyName defaultProfile -NotePropertyValue $guid -Force
+
+    if ($FontFace) {
+        # profiles.defaults applies to every profile, which is as close to "system default
+        # terminal font" as Terminal has without editing each profile individually.
+        if (-not $settings.profiles) {
+            $settings | Add-Member -NotePropertyName profiles -NotePropertyValue ([pscustomobject]@{}) 
+        }
+        if (-not $settings.profiles.defaults) {
+            $settings.profiles | Add-Member -NotePropertyName defaults -NotePropertyValue ([pscustomobject]@{ font = [pscustomobject]@{ face = $FontFace } })
+        } elseif (-not $settings.profiles.defaults.font) {
+            $settings.profiles.defaults | Add-Member -NotePropertyName font -NotePropertyValue ([pscustomobject]@{ face = $FontFace }) -Force
+        } else {
+            $settings.profiles.defaults.font | Add-Member -NotePropertyName face -NotePropertyValue $FontFace -Force
+        }
+        Write-ConfigLog "Windows Terminal font face: $FontFace"
+    }
+
+    $settings | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $settingsPath -Encoding utf8
+    Write-ConfigLog "Windows Terminal settings written, default profile $guid"
+}
+
+function Register-Coreutils {
+    param($ShellConfig)
+
+    $coreutils = Resolve-Executable -Name 'coreutils.exe' -Candidates @(
+        'C:\Program Files\coreutils\coreutils.exe',
+        'C:\Program Files\Coreutils\coreutils.exe'
+    )
+    # Inno installs land under Program Files\<AppName>; the folder name has changed between
+    # preview builds, so fall back to a search rather than guessing.
+    if (-not $coreutils) {
+        $hit = Get-ChildItem -Path 'C:\Program Files' -Filter 'coreutils.exe' -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($hit) { $coreutils = $hit.FullName }
+    }
+    if (-not $coreutils) {
+        throw 'coreutils.exe not found after winget install'
+    }
+    Write-ConfigLog "coreutils: $coreutils"
+
+    $directories = @((Split-Path -Parent $coreutils))
+    $shimDir = Join-Path (Split-Path -Parent $coreutils) 'shims'
+    if (Test-Path -LiteralPath $shimDir) { $directories += $shimDir }
+    foreach ($directory in $directories) { Add-MachinePathEntry -Directory $directory }
+
+    $probe = & $coreutils --version 2>&1 | Select-Object -First 1
+    Write-ConfigLog "coreutils probe: $probe"
+
+    # coreutils needs PowerShell 7.4+ for its PSReadLine integration; say so at first logon
+    # rather than letting it fail silently later.
+    if ($ShellConfig -and $ShellConfig.coreutils -and $ShellConfig.coreutils.requirePwsh) {
+        $pwsh = Resolve-Executable -Name 'pwsh.exe' -Candidates @('C:\Program Files\PowerShell\7\pwsh.exe')
+        if ($pwsh) {
+            $version = & $pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>&1
+            Write-ConfigLog "pwsh version for coreutils integration: $version"
+        }
+    }
+    return $coreutils
+}
+
+function Register-OhMyPosh {
+    param($ShellConfig, [string]$PwshPath)
+
+    $posh = Resolve-Executable -Name 'oh-my-posh.exe' -Candidates @(
+        'C:\Program Files\oh-my-posh\bin\oh-my-posh.exe'
+    )
+    if (-not $posh) { throw 'oh-my-posh.exe not found after winget install' }
+    Write-ConfigLog "oh-my-posh: $posh"
+
+    $themesPath = $env:POSH_THEMES_PATH
+    if (-not $themesPath -or -not (Test-Path -LiteralPath $themesPath)) {
+        $themesPath = Join-Path (Split-Path -Parent (Split-Path -Parent $posh)) 'themes'
+    }
+    if (-not (Test-Path -LiteralPath $themesPath)) {
+        throw "oh-my-posh themes directory not found (looked for POSH_THEMES_PATH and $themesPath)"
+    }
+    Write-ConfigLog "oh-my-posh themes: $themesPath"
+
+    $themeName = if ($ShellConfig.ohMyPosh -and $ShellConfig.ohMyPosh.theme) { [string]$ShellConfig.ohMyPosh.theme } else { 'jandedobbeleer.omp.json' }
+    $themePath = if (Test-Path -LiteralPath $themeName) { $themeName } else { Join-Path $themesPath $themeName }
+    if (-not (Test-Path -LiteralPath $themePath)) {
+        throw "oh-my-posh theme not found: $themePath"
+    }
+    Write-ConfigLog "oh-my-posh theme: $themePath"
+
+    # AllUsersAllHosts profile: applies to every user and every host, which is what "system
+    # default prompt" means here. Existing content is preserved and the block is delimited so
+    # a re-run replaces it instead of stacking duplicates.
+    $profilePath = Join-Path $PSHOME 'profile.ps1'
+    $begin = '# >>> wincloud oh-my-posh >>>'
+    $end = '# <<< wincloud oh-my-posh <<<'
+    $existing = if (Test-Path -LiteralPath $profilePath) { Get-Content -LiteralPath $profilePath -Raw } else { '' }
+    if ($existing -match [regex]::Escape($begin)) {
+        $existing = [regex]::Replace($existing, "(?s)$([regex]::Escape($begin)).*?$([regex]::Escape($end))", '').TrimEnd() + "`r`n"
+    }
+    $block = @(
+        $begin,
+        '# Interactive shells only: a prompt must never slow down or break a script.',
+        "if ([Environment]::UserInteractive -and `$Host.Name -eq 'ConsoleHost') {",
+        "    if (Test-Path '$posh') {",
+        "        (& '$posh' init pwsh --config '$themePath') | Invoke-Expression",
+        '    }',
+        '}',
+        $end
+    ) -join "`r`n"
+    Set-Content -LiteralPath $profilePath -Value ($existing + $block + "`r`n") -Encoding utf8
+    Write-ConfigLog "pwsh profile written: $profilePath"
+
+    # A Nerd Font is required for the glyphs in most themes; the font itself is installed
+    # separately because it is a machine-wide binary payload, not a setting.
+    Write-ConfigLog 'note: themes using Nerd Font glyphs need a Nerd Font installed for correct rendering'
+
+    return $posh
+}
+
+function Register-Fonts {
+    param(
+        $FontRecords,
+        [Parameter(Mandatory)][string]$PayloadDir,
+        [string]$Face = ''
+    )
+
+    $records = @($FontRecords | Where-Object { $_ })
+    if ($records.Count -eq 0) {
+        Write-ConfigLog 'no fonts configured, skipping'
+        return
+    }
+
+    $fontSourceDir = Join-Path $PayloadDir 'fonts'
+    if (-not (Test-Path -LiteralPath $fontSourceDir)) { throw "font payload directory missing: $fontSourceDir" }
+    Write-ConfigLog "font payload: $fontSourceDir"
+
+    $registryPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
+
+    function Test-FontRegistered {
+        param([string]$FileName)
+        $properties = (Get-ItemProperty -Path $registryPath -ErrorAction SilentlyContinue).PSObject.Properties
+        foreach ($property in $properties) {
+            if ($property.Name -like 'PS*') { continue }
+            if ([string]$property.Value -eq $FileName) { return $true }
+        }
+        return $false
+    }
+
+    # Shell.Application's CopyHere installs the font and registers it in one step. It runs
+    # asynchronously, hence the wait; if it does not land, copying the file and writing the
+    # registry value by hand is the documented fallback and takes effect on next boot.
+    $shellApp = $null
+    try { $shellApp = New-Object -ComObject Shell.Application } catch { Write-ConfigLog 'Shell.Application unavailable, will use direct copy' }
+
+    foreach ($record in $records) {
+        foreach ($fileName in @($record.files)) {
+            $source = Join-Path $fontSourceDir $fileName
+            if (-not (Test-Path -LiteralPath $source)) { throw "font file missing from payload: $fileName" }
+            if (Test-FontRegistered -FileName $fileName) {
+                Write-ConfigLog "font already registered: $fileName"
+                continue
+            }
+
+            $copied = $false
+            if ($shellApp) {
+                try {
+                    $fontsFolder = $shellApp.Namespace(0x14)
+                    $fontsFolder.CopyHere($source, 0x14)
+                    for ($wait = 0; $wait -lt 20 -and -not $copied; $wait++) {
+                        Start-Sleep -Milliseconds 500
+                        $copied = Test-FontRegistered -FileName $fileName
+                    }
+                } catch {
+                    Write-ConfigLog "CopyHere failed for $fileName : $($_.Exception.Message)"
+                }
+            }
+
+            if (-not $copied) {
+                $destination = Join-Path $env:SystemRoot "Fonts\$fileName"
+                Copy-Item -LiteralPath $source -Destination $destination -Force
+                $valueName = ($fileName -replace '\.(ttf|otf)$', '') -replace '-', ' '
+                New-ItemProperty -Path $registryPath -Name "$valueName (TrueType)" -Value $fileName -PropertyType String -Force | Out-Null
+                Write-ConfigLog "font installed by direct copy (active after next boot): $fileName"
+            } else {
+                Write-ConfigLog "font installed: $fileName"
+            }
+        }
+    }
+
+    if ($Face) {
+        # Classic conhost keeps its default font per user; Terminal picks its own up from settings.
+        if (-not (Test-Path -LiteralPath 'HKCU:\Console')) { New-Item -Path 'HKCU:\Console' -Force | Out-Null }
+        Set-ItemProperty -LiteralPath 'HKCU:\Console' -Name 'FaceName' -Value $Face -Force
+        Write-ConfigLog "console default font face: $Face"
+    }
+}
+
+function Set-GitSystemDefaults {
+    param($ShellConfig)
+
+    $git = Resolve-Executable -Name 'git.exe' -Candidates @('C:\Program Files\Git\cmd\git.exe')
+    if (-not $git) { throw 'git.exe not found after winget install' }
+    Write-ConfigLog "git: $git"
+
+    $defaults = if ($ShellConfig -and $ShellConfig.git) { $ShellConfig.git } else { $null }
+    if (-not $defaults) {
+        Write-ConfigLog 'no git defaults in preset, nothing to set'
+        return $git
+    }
+
+    foreach ($key in @($defaults.PSObject.Properties.Name)) {
+        $value = [string]$defaults.$key
+        if (-not $value) { continue }
+        $output = & $git config --system $key $value 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-ConfigLog "git config failed: $key = $value ($($output -join ' '))"
+        } else {
+            Write-ConfigLog "git --system $key = $value"
+        }
+    }
+
+    $systemConfig = & $git config --system --list 2>&1
+    ($systemConfig | Select-Object -First 20) | ForEach-Object { Write-ConfigLog "  system: $_" }
+    return $git
+}
+
+# ---- main ---------------------------------------------------------------------------
+if (-not (Test-Path -LiteralPath $ConfigPath)) {
+    Write-ConfigLog "config not found: $ConfigPath"
+    exit 1
+}
+
+$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$shell = $config.shell
+if (-not $shell) {
+    Write-ConfigLog 'no shell section in provision.json, nothing to configure'
+    exit 0
+}
+
+Write-ConfigLog '=== shell configuration start ==='
+
+$failures = New-Object System.Collections.ArrayList
+
+$pwshPath = Resolve-Executable -Name 'pwsh.exe' -Candidates @('C:\Program Files\PowerShell\7\pwsh.exe')
+if (-not $pwshPath) {
+    Write-ConfigLog 'pwsh.exe not found; PowerShell 7 must be installed before this step'
+    [void]$failures.Add('pwsh:missing')
+} else {
+    Write-ConfigLog "pwsh: $pwshPath"
+    Write-ConfigLog "pwsh version: $((& $pwshPath -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>&1) -join ' ')"
+
+    try {
+        Add-MachinePathEntry -Directory (Split-Path -Parent $pwshPath)
+
+        $appPaths = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\pwsh.exe'
+        if (-not (Test-Path -LiteralPath $appPaths)) { New-Item -Path $appPaths -Force | Out-Null }
+        Set-ItemProperty -LiteralPath $appPaths -Name '(default)' -Value $pwshPath -Force
+        Write-ConfigLog "App Paths registered: $appPaths"
+    } catch {
+        Write-ConfigLog "pwsh registration failed: $($_.Exception.Message)"
+        [void]$failures.Add('pwsh:registration')
+    }
+
+    # OpenSSH Server reads DefaultShell from this key; absent when the feature is not enabled.
+    try {
+        if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\OpenSSH') {
+            Set-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShell' -Value $pwshPath -Force
+            Write-ConfigLog "OpenSSH DefaultShell set to $pwshPath"
+        } else {
+            Write-ConfigLog 'OpenSSH Server not installed, DefaultShell skipped'
+        }
+    } catch {
+        Write-ConfigLog "OpenSSH DefaultShell failed: $($_.Exception.Message)"
+        [void]$failures.Add('openssh:defaultshell')
+    }
+}
+
+# Fonts first: Terminal is configured to reference a face name, so the face has to exist.
+$fontFace = ''
+if ($config.fonts) {
+    try {
+        Register-Fonts -FontRecords @($config.fonts) -PayloadDir $PayloadDir -Face ([string](@($config.fonts)[0].face))
+        $fontFace = [string](@($config.fonts)[0].face)
+    } catch {
+        Write-ConfigLog "font installation failed: $($_.Exception.Message)"
+        [void]$failures.Add('fonts')
+    }
+}
+
+if ($pwshPath) {
+    try {
+        Update-TerminalSettings -PwshPath $pwshPath -FontFace $fontFace
+    } catch {
+        Write-ConfigLog "Windows Terminal settings failed: $($_.Exception.Message)"
+        [void]$failures.Add('terminal')
+    }
+}
+
+if ($shell.coreutils) {
+    try { $null = Register-Coreutils -ShellConfig $shell } catch {
+        Write-ConfigLog "coreutils setup failed: $($_.Exception.Message)"
+        [void]$failures.Add('coreutils')
+    }
+}
+
+if ($shell.ohMyPosh) {
+    try { $null = Register-OhMyPosh -ShellConfig $shell -PwshPath $pwshPath } catch {
+        Write-ConfigLog "oh-my-posh setup failed: $($_.Exception.Message)"
+        [void]$failures.Add('ohmyposh')
+    }
+}
+
+if ($shell.git) {
+    try { $null = Set-GitSystemDefaults -ShellConfig $shell } catch {
+        Write-ConfigLog "git setup failed: $($_.Exception.Message)"
+        [void]$failures.Add('git')
+    }
+}
+
+if ($failures.Count -eq 0) {
+    Write-ConfigLog '=== shell configuration complete ==='
+    exit 0
+}
+Write-ConfigLog "=== shell configuration finished with $($failures.Count) failure(s): $($failures -join ', ') ==="
+exit 1

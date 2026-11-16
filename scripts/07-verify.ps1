@@ -1,0 +1,305 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Re-opens the serviced image and proves the preset was applied, then writes the build report.
+.DESCRIPTION
+    A serviced WIM that was never read back is not evidence. This step mounts the image read-only and
+    re-runs the same matching rules the servicing step used, so a rule that was recorded as removed
+    but is still present fails the build.
+
+    Output is manifest.json (machine readable, meant to travel with the release) and report.md
+    (human readable, used as the release notes body).
+#>
+[CmdletBinding()]
+param(
+    [string]$BuildRoot = 'C:\winbuild'
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'lib\Common.psm1') -Force
+Import-Module Dism -ErrorAction Stop
+
+$wimPath = Join-Path $BuildRoot 'media\sources\install.wim'
+$mediaDir = Join-Path $BuildRoot 'media'
+$reportDir = Join-Path $BuildRoot 'report'
+$verifyDir = Join-Path $BuildRoot 'verify'
+
+Assert-Path -Path $wimPath -Label 'install.wim'
+New-Directory -Path $reportDir
+if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
+New-Directory -Path $verifyDir
+
+$source = Read-JsonFile -Path (Join-Path $BuildRoot 'source\source.json')
+$baseline = Read-JsonFile -Path (Join-Path $BuildRoot 'report\baseline.json')
+$service = Read-JsonFile -Path (Join-Path $BuildRoot 'report\service.json')
+$unattend = Read-JsonFile -Path (Join-Path $BuildRoot 'report\unattend.json')
+$pack = Read-JsonFile -Path (Join-Path $BuildRoot 'report\pack.json')
+
+$failures = New-Object System.Collections.ArrayList
+$checks = New-Object System.Collections.ArrayList
+
+function Add-Check {
+    param([string]$Name, [bool]$Passed, [string]$Detail = '')
+    [void]$checks.Add([pscustomobject]@{ name = $Name; passed = $Passed; detail = $Detail })
+    if ($Passed) {
+        Write-Detail "pass: $Name"
+    } else {
+        Write-Note "FAIL: $Name $Detail"
+        [void]$failures.Add("$Name $Detail")
+    }
+}
+
+Write-Step 'Answer file'
+$unattendPath = Join-Path $mediaDir 'autounattend.xml'
+Add-Check -Name 'autounattend.xml present in media root' -Passed (Test-Path -LiteralPath $unattendPath)
+if (Test-Path -LiteralPath $unattendPath) {
+    $raw = Get-Content -LiteralPath $unattendPath -Raw
+    Add-Check -Name 'no unresolved tokens in answer file' -Passed (-not ($raw -match '\{\{[A-Z_]+\}\}'))
+    Add-Check -Name 'FirstLogonCommands points at the payload' -Passed ($raw -match 'Windows\\Setup\\Provision\\FirstBoot\.ps1')
+}
+
+Write-Step 'Mounted image assertions'
+$mounted = $false
+try {
+    Mount-WindowsImage -ImagePath $wimPath -Index 1 -Path $verifyDir -ReadOnly | Out-Null
+    $mounted = $true
+
+    $provisioned = @(Get-AppxProvisionedPackage -Path $verifyDir)
+    $removedSelectors = @($service.appx | Where-Object { $_.status -eq 'removed' } | ForEach-Object { $_.rule } | Sort-Object -Unique)
+    foreach ($selector in $removedSelectors) {
+        $still = @($provisioned | Where-Object { $_.DisplayName -like $selector })
+        Add-Check -Name "appx removed: $selector" -Passed ($still.Count -eq 0) -Detail (($still | ForEach-Object DisplayName) -join ', ')
+    }
+
+    $payloadDir = Join-Path $verifyDir 'Windows\Setup\Provision'
+    Add-Check -Name 'FirstBoot.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'FirstBoot.ps1'))
+    Add-Check -Name 'Configure-Shell.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Shell.ps1'))
+    Add-Check -Name 'Configure-Access.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Access.ps1'))
+    Add-Check -Name 'Configure-PowerToys.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-PowerToys.ps1'))
+    Add-Check -Name 'Configure-Memory.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Memory.ps1'))
+    Add-Check -Name 'Configure-Network.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Network.ps1'))
+    Add-Check -Name 'Reclaim-Memory.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Reclaim-Memory.ps1'))
+    Add-Check -Name 'provision.json embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'provision.json'))
+
+    # Fonts are shipped as files; a face name in Terminal settings is useless without them.
+    foreach ($font in @($service.fonts)) {
+        if (-not $font) { continue }
+        foreach ($fileName in @($font.files)) {
+            Add-Check -Name "font embedded: $fileName" -Passed (Test-Path -LiteralPath (Join-Path $payloadDir "fonts\$fileName"))
+        }
+    }
+
+    # Anything the preset asked to prune must actually be gone from the serviced image.
+    foreach ($record in @($service.pruned)) {
+        if (-not $record -or $record.status -ne 'removed') { continue }
+        $relative = [string]$record.rule
+        Add-Check -Name "pruned from image: $relative" -Passed (-not (Test-Path -LiteralPath (Join-Path $verifyDir $relative))) -Detail $record.detail
+    }
+
+    # Offline installers are only useful if the bytes that land in the image are the bytes the
+    # build downloaded, so each payload is rehashed from the serviced image.
+    foreach ($record in @($service.payloadFiles)) {
+        if (-not $record) { continue }
+        # Records carry their in-image path, which is not always payload\<file> (extracted tools
+        # live under payload\tools).
+        $relative = if ($record.path) { $record.path -replace '^[A-Za-z]:\\', '' } else { "Windows\Setup\Provision\payload\$($record.file)" }
+        $embedded = Join-Path $verifyDir $relative
+        if (-not (Test-Path -LiteralPath $embedded)) {
+            Add-Check -Name "payload embedded: $($record.file)" -Passed $false -Detail "missing at $relative"
+            continue
+        }
+        $embeddedSha = Get-Sha256 -Path $embedded
+        Add-Check -Name "payload embedded: $($record.file)" -Passed ($embeddedSha -eq $record.sha256) -Detail "sha256=$embeddedSha"
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $payloadDir 'provision.json')) {
+        $embedded = Get-Content -LiteralPath (Join-Path $payloadDir 'provision.json') -Raw | ConvertFrom-Json
+        $counts = "winget=$(@($embedded.winget).Count) offline=$(@($embedded.offline).Count) commands=$(@($embedded.commands).Count)"
+        Add-Check -Name 'provision.json parses' -Passed $true -Detail $counts
+
+        if ($embedded.shell) {
+            $shellBits = @()
+            if ($embedded.shell.ohMyPosh) { $shellBits += 'oh-my-posh' }
+            if ($embedded.shell.coreutils) { $shellBits += 'coreutils' }
+            if ($embedded.shell.git) { $shellBits += "git($(@($embedded.shell.git.PSObject.Properties).Count) keys)" }
+            Add-Check -Name 'shell configuration embedded' -Passed ($shellBits.Count -gt 0) -Detail ($shellBits -join ' ')
+        }
+
+        $accessBits = @()
+        $accessBits += "features=$(@($embedded.features).Count)"
+        $accessBits += "firewall=$(@($embedded.firewall).Count)"
+        $accessBits += "fonts=$(@($embedded.fonts).Count)"
+        if ($embedded.sudo) { $accessBits += "sudo=$($embedded.sudo.mode)" }
+        if ($embedded.powerToys) { $accessBits += "powertoys=$(@($embedded.powerToys.enabled.PSObject.Properties).Count)" }
+        if ($embedded.memory) { $accessBits += "pagefile=$($embedded.memory.pagefile.mode)" }
+        if ($embedded.network) { $accessBits += "network=$(@($embedded.network.PSObject.Properties).Count) groups" }
+        Add-Check -Name 'access configuration embedded' -Passed ($accessBits.Count -gt 0) -Detail ($accessBits -join ' ')
+
+        # Every declared offline installer must resolve to a file that actually shipped.
+        foreach ($item in @($embedded.offline)) {
+            if (-not $item) { continue }
+            Add-Check -Name "offline installer present: $($item.path)" -Passed (Test-Path -LiteralPath (Join-Path $verifyDir ($item.path -replace '^[A-Za-z]:\\', '')))
+        }
+    }
+
+    $featureResults = @($service.features | Where-Object { $_.status -eq 'disabled' })
+    foreach ($entry in $featureResults) {
+        $feature = Get-WindowsOptionalFeature -Path $verifyDir -FeatureName $entry.rule -ErrorAction SilentlyContinue
+        Add-Check -Name "feature disabled: $($entry.rule)" -Passed ($feature -and $feature.State -eq 'Disabled')
+    }
+
+    $imageInfo = Get-WindowsImage -ImagePath $wimPath -Index 1
+} finally {
+    if ($mounted) {
+        Dismount-WindowsImage -Path $verifyDir -Discard | Out-Null
+    }
+    if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Write-Step 'Artifacts'
+$finalWimBytes = (Get-Item -LiteralPath $wimPath).Length
+$baselineBytes = [int64]$baseline.wim.sizeBytes
+$deltaMb = [math]::Round(($baselineBytes - $finalWimBytes) / 1MB, 1)
+Add-Check -Name 'output ISO exists' -Passed (Test-Path -LiteralPath (Join-Path $BuildRoot "out\$($pack.iso.file)"))
+
+if ($failures.Count -gt 0) {
+    Write-Note "$($failures.Count) verification check(s) failed"
+}
+
+$appxRemoved = @($service.appx | Where-Object { $_.status -eq 'removed' })
+$appxSkipped = @($service.appx | Where-Object { $_.status -eq 'skipped' })
+$appxNoMatch = @($service.appx | Where-Object { $_.status -eq 'no-match' })
+$capRemoved = @($service.capabilities | Where-Object { $_.status -eq 'removed' })
+$capNoMatch = @($service.capabilities | Where-Object { $_.status -eq 'no-match' })
+$regSet = @($service.registry | Where-Object { $_.status -eq 'set' })
+$regFailed = @($service.registry | Where-Object { $_.status -eq 'failed' })
+$regUnverified = @($service.registry | Where-Object { $_.status -eq 'unverified' })
+
+# A value the build wrote but could not read back is not applied by any standard this pipeline
+# accepts: the whole point of the readback pass is to make silent drift a build failure.
+Add-Check -Name 'every registry value verified by readback' -Passed ($regUnverified.Count -eq 0) `
+    -Detail (($regUnverified | ForEach-Object { "$($_.rule): $($_.detail)" }) -join '; ')
+Add-Check -Name 'no registry write failed' -Passed ($regFailed.Count -eq 0) `
+    -Detail (($regFailed | ForEach-Object { $_.rule }) -join ', ')
+
+Write-JsonFile -Path (Join-Path $BuildRoot 'out\manifest.json') -InputObject ([pscustomobject]@{
+    schema      = 1
+    generatedAt = (Get-Date).ToUniversalTime().ToString('o')
+    source      = $source
+    selection   = $baseline.selected
+    preset      = $service.preset
+    image       = [pscustomobject]@{
+        file        = $pack.iso.file
+        sha256      = $pack.iso.sha256
+        sizeBytes   = $pack.iso.sizeBytes
+        volumeLabel = $pack.iso.label
+        wim         = [pscustomobject]@{
+            version   = $imageInfo.Version
+            sizeBytes = $finalWimBytes
+            sha256    = Get-Sha256 -Path $wimPath
+        }
+    }
+    unattend    = $unattend
+    tools       = [pscustomobject]@{ oscdimg = $pack.oscdimg }
+    results     = [pscustomobject]@{
+        appx         = $service.appx
+        features     = $service.features
+        capabilities = $service.capabilities
+        registry     = $service.registry
+        payload      = $service.payload
+        payloadFiles = $service.payloadFiles
+        fonts        = $service.fonts
+    }
+    verification = [pscustomobject]@{
+        passed = ($failures.Count -eq 0)
+        checks = @($checks)
+    }
+})
+
+$report = New-Object System.Collections.ArrayList
+[void]$report.Add("# $($pack.iso.file)")
+[void]$report.Add('')
+[void]$report.Add("Automated build of $($baseline.selected.name) ($($imageInfo.Version)).")
+[void]$report.Add('')
+[void]$report.Add('## Source')
+[void]$report.Add('')
+[void]$report.Add('| field | value |')
+[void]$report.Add('| --- | --- |')
+[void]$report.Add("| resolver | $($source.resolver.name) |")
+[void]$report.Add("| download URL | ``$($source.downloadUrl)`` |")
+[void]$report.Add("| ISO sha256 | ``$($source.file.sha256)`` |")
+[void]$report.Add("| edition | $($baseline.selected.name) |")
+[void]$report.Add("| preset | ``$($service.preset.file)`` |")
+[void]$report.Add("| preset sha256 | ``$($service.preset.sha256)`` |")
+[void]$report.Add('')
+[void]$report.Add('## Result')
+[void]$report.Add('')
+[void]$report.Add('| field | value |')
+[void]$report.Add('| --- | --- |')
+[void]$report.Add("| ISO sha256 | ``$($pack.iso.sha256)`` |")
+[void]$report.Add("| ISO size | $([math]::Round($pack.iso.sizeBytes / 1GB, 2)) GiB |")
+[void]$report.Add("| install.wim before | $([math]::Round($baselineBytes / 1MB, 1)) MB |")
+[void]$report.Add("| install.wim after | $([math]::Round($finalWimBytes / 1MB, 1)) MB ($deltaMb MB removed) |")
+[void]$report.Add("| pruned from media | $(@($service.pruned | Where-Object { $_.status -eq 'removed' }).Count) path(s) |")
+[void]$report.Add("| appx removed | $($appxRemoved.Count) |")
+[void]$report.Add("| capabilities removed | $($capRemoved.Count) |")
+[void]$report.Add("| registry values set | $($regSet.Count) |")
+if ($regUnverified.Count -gt 0) {
+    [void]$report.Add("| registry values unverified | $($regUnverified.Count) |")
+}
+[void]$report.Add("| verification | $(if ($failures.Count -eq 0) { 'passed' } else { "FAILED ($($failures.Count))" }) |")
+[void]$report.Add('')
+[void]$report.Add('## Appx packages removed')
+[void]$report.Add('')
+foreach ($entry in ($appxRemoved | Sort-Object detail -Unique)) {
+    [void]$report.Add("- ``$($entry.detail)``")
+}
+[void]$report.Add('')
+[void]$report.Add('## Rules that matched nothing')
+[void]$report.Add('')
+[void]$report.Add('Declared in the preset but absent from this image. Kept so one preset covers several releases;')
+[void]$report.Add('anything unexpected here is a signal that the image layout changed.')
+[void]$report.Add('')
+foreach ($entry in @($appxNoMatch) + @($capNoMatch)) {
+    [void]$report.Add("- $($entry.rule) ($($entry.detail))")
+}
+[void]$report.Add('')
+[void]$report.Add('## Rules skipped by the preset')
+[void]$report.Add('')
+foreach ($entry in $appxSkipped) {
+    [void]$report.Add("- $($entry.rule) — $($entry.detail)")
+}
+[void]$report.Add('')
+[void]$report.Add('## Registry values')
+[void]$report.Add('')
+foreach ($entry in $regSet) {
+    [void]$report.Add("- ``$($entry.rule)`` = $($entry.detail)")
+}
+if ($regFailed.Count -gt 0) {
+    [void]$report.Add('')
+    [void]$report.Add('Failed:')
+    foreach ($entry in $regFailed) { [void]$report.Add("- ``$($entry.rule)``") }
+}
+if ($regUnverified.Count -gt 0) {
+    [void]$report.Add('')
+    [void]$report.Add('Unverified (written, but the readback did not match):')
+    foreach ($entry in $regUnverified) { [void]$report.Add("- ``$($entry.rule)`` — $($entry.detail)") }
+}
+[void]$report.Add('')
+[void]$report.Add('## Verification')
+[void]$report.Add('')
+foreach ($check in $checks) {
+    [void]$report.Add("- $(if ($check.passed) { 'PASS' } else { 'FAIL' }) $($check.name) $($check.detail)")
+}
+$report | Set-Content -LiteralPath (Join-Path $reportDir 'report.md') -Encoding utf8
+
+Write-Step "Report written to $reportDir\report.md"
+Write-Detail "ISO: $($pack.iso.file) ($([math]::Round($pack.iso.sizeBytes / 1GB, 2)) GiB)"
+Write-Detail "sha256: $($pack.iso.sha256)"
+
+if ($failures.Count -gt 0) {
+    throw "verification failed: $($failures -join '; ')"
+}
+
+Write-Step 'Verification passed'

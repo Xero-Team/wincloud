@@ -1,0 +1,8 @@
+build/
+out/
+*.iso
+*.wim
+*.esd
+*.swm
+*.7z.*
+DSC/*.mof
