@@ -97,6 +97,12 @@ try {
         Add-Check -Name "pruned from image: $relative" -Passed (-not (Test-Path -LiteralPath (Join-Path $verifyDir $relative))) -Detail $record.detail
     }
 
+    # A prune the servicing step could not complete is a deviation from the preset, not a warning:
+    # the report already names the path, so the build should not ship a larger image silently.
+    $pruneFailed = @($service.pruned | Where-Object { $_.status -eq 'failed' })
+    Add-Check -Name 'every declared prune completed' -Passed ($pruneFailed.Count -eq 0) `
+        -Detail (($pruneFailed | ForEach-Object { "$($_.rule): $($_.detail)" }) -join '; ')
+
     # Offline installers are only useful if the bytes that land in the image are the bytes the
     # build downloaded, so each payload is rehashed from the serviced image.
     foreach ($record in @($service.payloadFiles)) {

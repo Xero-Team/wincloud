@@ -79,5 +79,47 @@ if ($optimizeIndex -gt $commitIndex) { throw 'Optimize-Image must run before the
 $pruneIndex = $service.IndexOf('Pruning media and optional payloads')
 if ($pruneIndex -lt 0 -or $pruneIndex -gt $commitIndex) { throw 'pruning must run inside the mount session' }
 
+# ---- pruning survives locked-down ACLs ----------------------------------------------
+# Files under Windows\Web carry ACLs that deny delete to everyone but TrustedInstaller, and the
+# third CI run died there on Windows\Web\Wallpaper\Spotlight\img14.jpg. The delete therefore has
+# to take ownership first and report a surviving path instead of throwing mid-servicing.
+foreach ($needle in @('takeown.exe', 'icacls.exe', '*S-1-5-32-544:F', 'Remove-ImagePath')) {
+    if ($service -notmatch [regex]::Escape($needle)) { throw "04 does not handle ACL-protected files: missing $needle" }
+}
+if ($service -match 'Remove-Item -LiteralPath \$target -Recurse -Force\r?\n') {
+    throw 'pruning still deletes without an ownership reset'
+}
+
+# Exercise the helper itself. Only the happy path runs here; the ownership branch needs Windows.
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $repo 'scripts/04-service-image.ps1'), [ref]$null, [ref]$null)
+$wanted = @('Get-PathBytes', 'Remove-ImagePath')
+$extracted = 0
+foreach ($function in $ast.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $node.Name
+        }, $true)) {
+    . ([scriptblock]::Create($function.Extent.Text))
+    $extracted++
+}
+if ($extracted -ne $wanted.Count) { throw "expected to extract $($wanted.Count) functions, got $extracted" }
+
+$temp = Join-Path ([System.IO.Path]::GetTempPath()) ('wincloud-prune-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path (Join-Path $temp 'sub') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $temp 'sub\a.bin') -Value ('x' * 4096) -NoNewline
+$pruned = Remove-ImagePath -Path $temp
+if (-not $pruned.removed) { throw 'Remove-ImagePath failed on a writable path' }
+if (Test-Path -LiteralPath $temp) { throw 'Remove-ImagePath reported success but the path survived' }
+if ($pruned.bytes -lt 4096) { throw "expected at least 4096 bytes removed, got $($pruned.bytes)" }
+if ($pruned.reset) { throw 'a plain delete should not report an ownership reset' }
+Write-Host "prune helper: removed $($pruned.bytes) bytes, no ownership reset needed"
+
+# A path that does not exist must not be reported as removed bytes.
+$ghost = Join-Path ([System.IO.Path]::GetTempPath()) ('wincloud-ghost-' + [guid]::NewGuid().ToString('N'))
+$onGhost = Remove-ImagePath -Path $ghost
+if (-not $onGhost.removed) { throw 'an absent path already satisfies the postcondition' }
+if ($onGhost.bytes -ne 0) { throw 'a missing path must measure as zero bytes' }
+if ($onGhost.reset) { throw 'an absent path must not trigger an ownership reset' }
+
 Write-Host "order: prune=$pruneIndex optimize=$optimizeIndex commit=$commitIndex"
 Write-Host "`nALL DISM/THEME CHECKS PASSED"

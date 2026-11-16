@@ -136,11 +136,63 @@ function Compare-RegistryData {
     }
 }
 
+function Get-PathBytes {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return [int64]0 }
+    $measured = Get-ChildItem -LiteralPath $Path -Recurse -File -ErrorAction SilentlyContinue |
+        Measure-Object -Property Length -Sum
+    # Measure-Object only carries .Sum when at least one object had the property. An empty
+    # directory yields an object without it, and under StrictMode that read is a terminating
+    # error - the same trap that broke the Fido call.
+    if (-not $measured) { return [int64]0 }
+    if (-not (@($measured.PSObject.Properties.Name) -contains 'Sum')) { return [int64]0 }
+    if ($null -eq $measured.Sum) { return [int64]0 }
+    return [int64]$measured.Sum
+}
+
+<#
+    Files under Windows\Web keep the ACLs Microsoft shipped, which deny delete to everyone but
+    TrustedInstaller. Remove-Item -Force clears the read-only attribute but not that ACE, so the
+    third CI run died on Windows\Web\Wallpaper\Spotlight\img14.jpg after everything before it had
+    succeeded. Taking ownership is the documented way past it; the caller decides whether a
+    remaining path is fatal, because one stubborn wallpaper file should not discard a serviced WIM.
+#>
+function Remove-ImagePath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    # A path that is already gone satisfies the postcondition. Falling through to the ownership
+    # branch here would blame an ACL for a missing file.
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return [pscustomobject]@{ removed = $true; bytes = [int64]0; reset = $false }
+    }
+
+    $bytes = Get-PathBytes -Path $Path
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        return [pscustomobject]@{ removed = $true; bytes = $bytes; reset = $false }
+    } catch {
+        Write-Detail "delete denied, resetting ownership: $($_.Exception.Message)"
+    }
+
+    Invoke-Native -FilePath 'takeown.exe' -ArgumentList @('/f', $Path, '/r', '/d', 'Y') -AllowFailure | Out-Null
+    # SID instead of the group name: 'Administrators' is localized on non-English images.
+    Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($Path, '/grant', '*S-1-5-32-544:F', '/t', '/c', '/q') -AllowFailure | Out-Null
+
+    # The ownership reset makes previously unreadable files countable, so measure again.
+    $bytes = Get-PathBytes -Path $Path
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        return [pscustomobject]@{ removed = $true; bytes = $bytes; reset = $true }
+    } catch {
+        Write-Note "still cannot delete after ownership reset: $($_.Exception.Message)"
+        return [pscustomobject]@{ removed = $false; bytes = 0; reset = $true }
+    }
+}
+
 function Convert-RegType {
     param([Parameter(Mandatory)][string]$Type)
     switch ($Type.ToLowerInvariant()) {
-        'string' { return 'REG_SZ' }
-        'expandstring' { return 'REG_EXPAND_SZ' }
+        'string' { return 'REG_SZ' }        'expandstring' { return 'REG_EXPAND_SZ' }
         'dword' { return 'REG_DWORD' }
         'qword' { return 'REG_QWORD' }
         'multistring' { return 'REG_MULTI_SZ' }
@@ -501,13 +553,18 @@ try {
             Write-Note "no-match (prune): $relative"
             continue
         }
-        $sum = (Get-ChildItem -LiteralPath $target -Recurse -File -ErrorAction SilentlyContinue |
-            Measure-Object -Property Length -Sum).Sum
-        if (-not $sum) { $sum = 0 }
-        Remove-Item -LiteralPath $target -Recurse -Force
-        $prunedBytes += $sum
-        Add-Result $pruneResults $relative 'removed' "$([math]::Round($sum / 1MB, 1)) MB"
-        Write-Detail "removed: $relative ($([math]::Round($sum / 1MB, 1)) MB)"
+        $outcome = Remove-ImagePath -Path $target
+        if (-not $outcome.removed) {
+            # Reported, not fatal: the mounted, serviced WIM is worth more than one wallpaper
+            # directory, and 07-verify fails the build on this record anyway.
+            Add-Result $pruneResults $relative 'failed' 'still present after ownership reset'
+            continue
+        }
+        $prunedBytes += $outcome.bytes
+        $sizeMb = [math]::Round($outcome.bytes / 1MB, 1)
+        $note = if ($outcome.reset) { "$sizeMb MB, after ownership reset" } else { "$sizeMb MB" }
+        Add-Result $pruneResults $relative 'removed' $note
+        Write-Detail "removed: $relative ($note)"
     }
     Write-Detail "pruned total: $([math]::Round($prunedBytes / 1MB, 1)) MB"
 
