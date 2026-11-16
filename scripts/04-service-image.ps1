@@ -689,3 +689,9 @@ $noMatch = (Get-Count $appxResults 'no-match') + (Get-Count $capabilityResults '
 if ($noMatch -gt 0) {
     Write-Note "$noMatch rule(s) matched nothing. That is expected for rules kept for other editions; review report/service.json before shipping."
 }
+
+# Every tolerated failure above (dism /AnalyzeComponentStore, dism /Optimize-Image, reg add,
+# reg unload) leaves $LASTEXITCODE non-zero. GitHub's pwsh wrapper closes every step with
+# `exit $LASTEXITCODE`, so without this line a fully serviced image was reported as a failed step:
+# servicing finished at "wim size: 6366.7 MB" and the step still exited 1.
+exit 0

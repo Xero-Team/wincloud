@@ -51,3 +51,6 @@ if (-not $installImage) { throw 'Neither sources\install.esd nor sources\install
 
 Write-Detail "image file: $(Split-Path -Leaf $installImage) ($(Get-SizeMb -Path $installImage) MB)"
 Write-Step 'Media tree expanded'
+
+# See 00-preflight: the step status comes from this script, not from 7-Zip's last exit code.
+exit 0

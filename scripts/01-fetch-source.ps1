@@ -130,3 +130,7 @@ Write-JsonFile -Path (Join-Path $sourceDir 'source.json') -InputObject ([pscusto
 })
 
 Write-Step 'Source ISO ready'
+
+# curl and Fido both run with tolerated failures; without this the wrapper's `exit $LASTEXITCODE`
+# would report the step as failed after a successful download.
+exit 0

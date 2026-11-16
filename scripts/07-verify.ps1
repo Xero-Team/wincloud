@@ -310,3 +310,7 @@ if ($failures.Count -gt 0) {
 }
 
 Write-Step 'Verification passed'
+
+# Failures above throw, so reaching this point means everything checked out; exit explicitly so
+# the wrapper cannot report a tolerated DISM query exit code as the step status.
+exit 0

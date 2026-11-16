@@ -77,3 +77,6 @@ Write-JsonFile -Path (Join-Path $reportDir 'unattend.json') -InputObject ([pscus
 })
 
 Write-Step 'Answer file staged'
+
+# The step status must come from this script, not from a leftover native exit code.
+exit 0

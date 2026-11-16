@@ -131,6 +131,21 @@ if ($fetch -notmatch '-File \$fidoPath') {
 }
 if ($failures.Count -eq 0) { Write-Host '  Fido runs out of process' }
 
+# ---- pipeline scripts own their exit status ------------------------------------------
+# GitHub's pwsh wrapper ends every step with `exit $LASTEXITCODE`. Every script here deliberately
+# tolerates some non-zero native exits (dism /AnalyzeComponentStore, dism /Optimize-Image, reg
+# unload, curl with retries), so a script that does not end with `exit 0` reports a fully
+# successful run as a failed step - which is exactly what happened to the fifth build.
+$pipelineScripts = @(Get-ChildItem -LiteralPath (Join-Path $repo 'scripts') -File -Filter '*.ps1')
+foreach ($script in $pipelineScripts) {
+    $lines = @(Get-Content -LiteralPath $script.FullName | Where-Object { $_.Trim() })
+    if ($lines.Count -eq 0 -or $lines[-1].Trim() -ne 'exit 0') {
+        Write-Host "  FAIL $($script.Name) does not end with 'exit 0'" -ForegroundColor Red
+        [void]$failures.Add("exit:$($script.Name)")
+    }
+}
+if ($failures.Count -eq 0) { Write-Host "  $($pipelineScripts.Count) pipeline scripts end with exit 0" }
+
 if ($failures.Count -gt 0) {
     throw "syntax/shape validation failed: $($failures -join ', ')"
 }

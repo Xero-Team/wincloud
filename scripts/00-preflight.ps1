@@ -43,3 +43,8 @@ New-Directory -Path $BuildRoot
 Write-Detail "build root: $BuildRoot"
 
 Write-Step 'Preflight passed'
+
+# The step's status must reflect this script, not the last native command it happened to run:
+# GitHub's pwsh wrapper ends with `exit $LASTEXITCODE`, so a tolerated non-zero exit anywhere in
+# the script would mark a successful step as failed.
+exit 0

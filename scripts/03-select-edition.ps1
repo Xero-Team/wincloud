@@ -94,3 +94,6 @@ Write-JsonFile -Path (Join-Path $reportDir 'baseline.json') -InputObject ([pscus
 })
 
 Write-Step "Edition selected: $($selected.ImageName) ($version)"
+
+# DISM queries leave $LASTEXITCODE behind; the wrapper would otherwise reuse it as the step status.
+exit 0

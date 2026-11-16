@@ -90,3 +90,7 @@ Write-JsonFile -Path (Join-Path $reportDir 'pack.json') -InputObject ([pscustomo
 })
 
 Write-Step 'ISO packed'
+
+# oscdimg's exit code is checked where it runs; the wrapper must not reuse a tolerated non-zero
+# code from an earlier command as this step's status.
+exit 0
