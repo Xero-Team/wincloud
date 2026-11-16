@@ -79,6 +79,16 @@ if ($optimizeIndex -gt $commitIndex) { throw 'Optimize-Image must run before the
 $pruneIndex = $service.IndexOf('Pruning media and optional payloads')
 if ($pruneIndex -lt 0 -or $pruneIndex -gt $commitIndex) { throw 'pruning must run inside the mount session' }
 
+# The boot optimization is an optimization: a DISM refusal must be recorded, not fatal. Observed
+# as 0xd000003a right after /ResetBase, which reports "No operation was performed" and leaves the
+# image intact - discarding a fully serviced image there would cost the whole build.
+if ($service -notmatch "Optimize-Image', '/Boot'\) -AllowFailure") {
+    throw 'boot optimization must not be fatal'
+}
+if ($service -notmatch 'optimizeBoot = \$bootOptimize') {
+    throw 'boot optimization outcome must be recorded in service.json'
+}
+
 # ---- pruning survives locked-down ACLs ----------------------------------------------
 # Files under Windows\Web carry ACLs that deny delete to everyone but TrustedInstaller, and the
 # third CI run died there on Windows\Web\Wallpaper\Spotlight\img14.jpg. The delete therefore has

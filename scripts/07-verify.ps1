@@ -251,6 +251,7 @@ $report = New-Object System.Collections.ArrayList
 [void]$report.Add("| appx removed | $($appxRemoved.Count) |")
 [void]$report.Add("| capabilities removed | $($capRemoved.Count) |")
 [void]$report.Add("| registry values set | $($regSet.Count) |")
+[void]$report.Add("| boot optimization | $($service.optimizeBoot) |")
 if ($regUnverified.Count -gt 0) {
     [void]$report.Add("| registry values unverified | $($regUnverified.Count) |")
 }

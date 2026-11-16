@@ -53,6 +53,10 @@ $registryResults = New-Object System.Collections.ArrayList
 $payloadResults = New-Object System.Collections.ArrayList
 $pruneResults = New-Object System.Collections.ArrayList
 
+# Assigned inside the mount session; initialised here so the report assembly can read it even if
+# servicing fails before that point (strict mode rejects an unassigned read).
+$bootOptimize = 'not-run'
+
 function Add-Result {
     param($List, [string]$Rule, [string]$Status, [string]$Detail = '')
     [void]$List.Add([pscustomobject]@{ rule = $Rule; status = $Status; detail = $Detail })
@@ -598,10 +602,29 @@ try {
 
     # ---- boot optimization ---------------------------------------------------------
     # Documented as the last servicing action before the image is applied to a device; it
-    # reduces the online configuration work the OS does on first boot.
+    # reduces the online configuration work the OS does on first boot. It is still an
+    # optimization, so a refusal is recorded and the build continues: 0xd000003a ("an error
+    # occurred closing a servicing component") has been observed directly after /ResetBase and
+    # says "No operation was performed", which leaves the image intact. Throwing away a fully
+    # serviced image over an optional step would cost more than running without it.
     if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'optimizeBoot') -and [bool]$imageConfig['optimizeBoot']) {
         Write-Step 'Optimizing image for first boot (/Optimize-Image /Boot)'
-        Invoke-Native -FilePath 'dism.exe' -ArgumentList @('/English', "/Image:$mountDir", '/Optimize-Image', '/Boot') | Out-Null
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            $run = Invoke-Native -FilePath 'dism.exe' -ArgumentList @('/English', "/Image:$mountDir", '/Optimize-Image', '/Boot') -AllowFailure
+            if ($run.ExitCode -eq 0) {
+                $bootOptimize = 'applied'
+                break
+            }
+            # DISM's own advice for this failure is to wait and try again.
+            $bootOptimize = "failed: exit $($run.ExitCode)"
+            Write-Note "boot optimization failed (attempt $attempt/2, exit $($run.ExitCode))"
+            if ($attempt -lt 2) { Start-Sleep -Seconds 60 }
+        }
+        if ($bootOptimize -ne 'applied') {
+            Write-Note "shipping without boot optimization: $bootOptimize"
+        }
+    } else {
+        $bootOptimize = 'skipped'
     }
 
     Write-Step 'Committing image'
@@ -644,6 +667,7 @@ Write-JsonFile -Path (Join-Path $reportDir 'service.json') -InputObject ([pscust
     fonts        = @($fontRecords)
     pruned       = @($pruneResults)
     image        = if ($imageConfig) { $imageConfig } else { $null }
+    optimizeBoot = $bootOptimize
     wim          = [pscustomobject]@{ sizeBytes = (Get-Item -LiteralPath $wimPath).Length; sha256 = Get-Sha256 -Path $wimPath }
     servicedAt   = (Get-Date).ToUniversalTime().ToString('o')
 })
@@ -658,6 +682,7 @@ Write-Detail "appx:       removed=$(Get-Count $appxResults 'removed') skipped=$(
 Write-Detail "features:   changed=$(Get-Count $featureResults 'disabled') no-match=$(Get-Count $featureResults 'no-match')"
 Write-Detail "capability: removed=$(Get-Count $capabilityResults 'removed') no-match=$(Get-Count $capabilityResults 'no-match')"
 Write-Detail "registry:   set=$(Get-Count $registryResults 'set') unverified=$(Get-Count $registryResults 'unverified') failed=$(Get-Count $registryResults 'failed')"
+Write-Detail "boot opt:   $bootOptimize"
 Write-Detail "wim size:   $(Get-SizeMb -Path $wimPath) MB"
 
 $noMatch = (Get-Count $appxResults 'no-match') + (Get-Count $capabilityResults 'no-match')
