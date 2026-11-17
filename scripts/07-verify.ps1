@@ -50,6 +50,17 @@ function Add-Check {
     }
 }
 
+# Fido returns a signed, time-limited download URL. The query string is the credential, and the
+# report and manifest both end up as release assets, so only the part that identifies the media
+# (scheme, host, path) is published.
+function Get-UrlWithoutQuery {
+    param([string]$Url)
+    if (-not $Url) { return '' }
+    $parsed = $null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$parsed)) { return $Url }
+    return $parsed.GetLeftPart([System.UriPartial]::Path)
+}
+
 Write-Step 'Answer file'
 $unattendPath = Join-Path $mediaDir 'autounattend.xml'
 Add-Check -Name 'autounattend.xml present in media root' -Passed (Test-Path -LiteralPath $unattendPath)
@@ -152,14 +163,16 @@ try {
         }
     }
 
-    # 04 disables with `-Remove`, so the feature's payload leaves the image; Get-WindowsOptionalFeature
-    # then reports either State=Disabled or no record at all. Both satisfy "not enabled", and the
-    # observed value goes into the detail so the report says what was actually seen.
+    # 04 disables with `Disable-WindowsOptionalFeature -Remove`. The offline image then reports
+    # State=Disabled, or DisabledWithPayloadRemoved once the payload is gone, or no record at all.
+    # All of those mean "not enabled", so match the prefix instead of enumerating the values - the
+    # eighth run failed on the second one. The observed state goes into the detail either way.
     $featureResults = @($service.features | Where-Object { $_.status -eq 'disabled' })
     foreach ($entry in $featureResults) {
         $feature = Get-WindowsOptionalFeature -Path $verifyDir -FeatureName $entry.rule -ErrorAction SilentlyContinue
         $stateNow = if ($feature) { [string]$feature.State } else { 'absent' }
-        Add-Check -Name "feature disabled: $($entry.rule)" -Passed ($stateNow -in @('Disabled', 'absent')) -Detail "state=$stateNow"
+        $isDisabled = ($stateNow -eq 'absent') -or ($stateNow -like 'Disabled*')
+        Add-Check -Name "feature disabled: $($entry.rule)" -Passed $isDisabled -Detail "state=$stateNow"
     }
 
     $imageInfo = Get-WindowsImage -ImagePath $wimPath -Index 1
@@ -199,7 +212,16 @@ Add-Check -Name 'no registry write failed' -Passed ($regFailed.Count -eq 0) `
 Write-JsonFile -Path (Join-Path $BuildRoot 'out\manifest.json') -InputObject ([pscustomobject]@{
     schema      = 1
     generatedAt = (Get-Date).ToUniversalTime().ToString('o')
-    source      = $source
+    # Fido hands out a time-limited signed URL; its query string is a download token, and the
+    # manifest is published as a release asset. Host and path identify the exact media, so the
+    # provenance survives without shipping the credential.
+    source      = [pscustomobject]@{
+        requested   = $source.requested
+        resolver    = $source.resolver
+        downloadUrl = Get-UrlWithoutQuery -Url $source.downloadUrl
+        file        = $source.file
+        fetchedAt   = $source.fetchedAt
+    }
     selection   = $baseline.selected
     preset      = $service.preset
     image       = [pscustomobject]@{
@@ -240,7 +262,7 @@ $report = New-Object System.Collections.ArrayList
 [void]$report.Add('| field | value |')
 [void]$report.Add('| --- | --- |')
 [void]$report.Add("| resolver | $($source.resolver.name) |")
-[void]$report.Add("| download URL | ``$($source.downloadUrl)`` |")
+[void]$report.Add("| download URL | ``$(Get-UrlWithoutQuery -Url $source.downloadUrl)`` |")
 [void]$report.Add("| ISO sha256 | ``$($source.file.sha256)`` |")
 [void]$report.Add("| edition | $($baseline.selected.name) |")
 [void]$report.Add("| preset | ``$($service.preset.file)`` |")

@@ -108,8 +108,8 @@ if (-not $verify.Contains('payload\fonts')) {
 if ($verify.Contains('Join-Path $payloadDir "fonts\')) {
     throw '07-verify still checks a font path that no build step writes'
 }
-if (-not $verify.Contains("@('Disabled', 'absent')")) {
-    throw '07-verify does not accept a removed feature as disabled'
+if (-not $verify.Contains("'Disabled*'")) {
+    throw '07-verify does not accept a payload-removed feature as disabled'
 }
 if (-not $verify.Contains('-Detail "state=$stateNow"')) {
     throw '07-verify does not record the observed feature state'
@@ -117,6 +117,23 @@ if (-not $verify.Contains('-Detail "state=$stateNow"')) {
 if (-not $shellScript.Contains("Join-Path `$PayloadDir 'fonts'")) {
     throw 'Configure-Shell does not read fonts from $PayloadDir\fonts'
 }
-Write-Host 'verify paths: fonts under payload\fonts, removed features accepted'
+# Fido's URL carries a signed download token and both artifacts are published as release assets.
+if (-not $verify.Contains('Get-UrlWithoutQuery')) {
+    throw '07-verify publishes the signed download URL without stripping its query string'
+}
+$verifyAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $repo 'scripts/07-verify.ps1'), [ref]$null, [ref]$null)
+$urlFn = $verifyAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Get-UrlWithoutQuery'
+    }, $true) | Select-Object -First 1
+if (-not $urlFn) { throw 'Get-UrlWithoutQuery is not defined in 07-verify.ps1' }
+. ([scriptblock]::Create($urlFn.Extent.Text))
+$redacted = Get-UrlWithoutQuery -Url 'https://host.example/a/b.iso?t=secret&P1=1'
+if ($redacted -ne 'https://host.example/a/b.iso') { throw "url redaction kept the query string: $redacted" }
+if ((Get-UrlWithoutQuery -Url '') -ne '') { throw 'url redaction must tolerate an empty url' }
+if ((Get-UrlWithoutQuery -Url 'not a url') -ne 'not a url') { throw 'url redaction must pass non-urls through' }
+Write-Host 'verify paths: fonts under payload\fonts, removed features accepted, signed URL redacted'
 
 Write-Host "`nALL FONT/ACCESS CHECKS PASSED"
