@@ -218,7 +218,7 @@ MouseButtonLock。**没列出来的模块保持 PowerToys 出厂默认**，不�
 | 服务完重新 `/Export-Image` | 官方文档：*"修改镜像会留下额外资源文件，导出会去掉不再引用的部分"* | 几分钟 + 一次全量读写 |
 | `/Optimize-Image /Boot` | 官方文档：减少首次启动的在线配置时间，且应是应用到设备前对镜像的最后一个操作 | 无 |
 | 删除 `Windows\Web\Wallpaper`、`\4K`、`\Screen` | 纯色桌面不需要壁纸素材 | 无壁纸可换（可另行放回） |
-| 删除 `Winre.wim`（本镜像**已开启**） | 约 500 MB | "重置此电脑"、自动修复失效，见下 |
+| ~~删除 `Winre.wim`~~ | **不可在构建期做**：Setup 的 SafeOS 阶段要从 `install.wim` 提取它，删了就 `0x80070003` 装不上 | 改为首启 `reagentc /disable` + 删文件，见下 |
 
 `/Optimize-Image /Boot` 放在卸载镜像前的最后一步，就是按文档要求"最后一个操作"来的。
 
@@ -242,7 +242,7 @@ MouseButtonLock。**没列出来的模块保持 PowerToys 出厂默认**，不�
 
 | 项 | 开启位置 | 得到的 | 失去的 | 回滚 |
 | --- | --- | --- | --- | --- |
-| WinRE 移除 | `image.removeWinRE: true` | 约 500 MB、更短的首次启动 | "重置此电脑"、自动修复、启动修复全部不可用 | 改回 `false` 重建镜像。已装机器**无法**恢复，只能重装 |
+| WinRE 移除 | `provision.commands` 里的 `reagentc /disable`（首启执行） | 约 500 MB、更短的首次启动 | "重置此电脑"、自动修复、启动修复全部不可用 | 去掉那条 command 重建镜像。已装机器**无法**恢复，只能重装 |
 | Defender 关闭 | `registry` 段 8 条策略 + 6 个服务 `Start=4` | 实时扫描的 CPU/IO 开销归零，测试大型安装包快很多 | 没有实时防护、没有按访问扫描、没有云保护。**下载的测试样本可以直接执行** | 删掉那 14 条并重建；已装机器需要手工改回策略与服务并重启 |
 | Windows Update 关闭 | `registry` 段 3 条 AU 策略 + `wuauserv`/`UsoSvc`/`WaaSMedicSvc` `Start=4` | 不会在测试中途重启或抢带宽，环境在一段时间内固定不变 | 没有月度补丁、没有驱动更新，Store 与 Defender 定义也不再更新 | 同上：删条目并重建。想临时打补丁可手工 `Start=3` 启动服务再恢复 |
 

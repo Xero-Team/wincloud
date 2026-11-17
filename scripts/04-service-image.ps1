@@ -545,7 +545,7 @@ try {
         Write-Detail "embedded: $($file.Name) ($(Get-SizeMb -Path $file.FullName) MB)"
     }
 
-    # ---- image pruning (wallpapers, optional WinRE) --------------------------------
+    # ---- image pruning (wallpapers) ------------------------------------------------
     Write-Step 'Pruning media and optional payloads'
     $removePaths = @()
     if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'removePaths')) { $removePaths = @($imageConfig['removePaths']) }
@@ -572,17 +572,10 @@ try {
     }
     Write-Detail "pruned total: $([math]::Round($prunedBytes / 1MB, 1)) MB"
 
-    if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'removeWinRE') -and [bool]$imageConfig['removeWinRE']) {
-        $winre = Join-Path $mountDir 'Windows\System32\Recovery\Winre.wim'
-        if (Test-Path -LiteralPath $winre) {
-            $winreMb = [math]::Round((Get-Item -LiteralPath $winre).Length / 1MB, 1)
-            Remove-Item -LiteralPath $winre -Force
-            Add-Result $pruneResults 'Windows\System32\Recovery\Winre.wim' 'removed' "$winreMb MB, reset this PC unavailable"
-            Write-Note "WinRE removed ($winreMb MB): 'Reset this PC' and automatic repair will not work"
-        } else {
-            Add-Result $pruneResults 'Windows\System32\Recovery\Winre.wim' 'no-match' 'not present'
-        }
-    }
+    # WinRE is deliberately NOT pruned here. Setup's Downlevel phase extracts
+    # \Windows\System32\Recovery\winre.wim from install.wim to build its SafeOS; with the file
+    # gone that step fails with 0x80070003 and the whole install dies before the image is
+    # applied. The preset disables WinRE at first boot instead (reagentc /disable).
 
     # ---- component cleanup ---------------------------------------------------------
     # ResetBase removes superseded components; the image is disposable, so the loss of

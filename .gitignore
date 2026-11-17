@@ -6,3 +6,6 @@ out/
 *.swm
 *.7z.*
 DSC/*.mof
+
+# local VM test harness (compose .env holds the admin password)
+.wintest/

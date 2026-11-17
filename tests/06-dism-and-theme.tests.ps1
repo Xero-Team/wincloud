@@ -18,10 +18,13 @@ Write-Host "removePaths: $($removePaths -join ', ')"
 foreach ($required in @('Windows\Web\Wallpaper', 'Windows\Web\4K', 'Windows\Web\Screen')) {
     if ($removePaths -notcontains $required) { throw "removePaths missing $required" }
 }
-# The image is disposable (graphical office/software testing inside a VM), so the recovery
-# environment is dropped along with reset/repair. Rolling this back is a one-word edit.
-if ($image['removeWinRE'] -ne $true) { throw 'removeWinRE should be true for a disposable VM image' }
-Write-Host "removeWinRE: $($image['removeWinRE'])"
+# WinRE must NOT be pruned from install.wim: Setup's Downlevel phase extracts winre.wim to build
+# SafeOS, and the ninth build died with exactly that failure (0x80070003). Removal moved to the
+# first-boot commands (reagentc /disable), so the image section must no longer carry the flag.
+if (Test-Key -Object $image -Key 'removeWinRE') { throw 'image.removeWinRE must not be set: pruning winre.wim breaks Setup (0x80070003)' }
+$provisionCommands = @($preset['provision']['commands'])
+if (-not ($provisionCommands | Where-Object { $_ -match '^reagentc\s+/disable' })) { throw 'provision.commands should disable WinRE at first boot' }
+Write-Host "WinRE: not pruned at build time, disabled at first boot ($($provisionCommands.Count) commands)"
 
 # ---- theme registry -----------------------------------------------------------------
 $registry = @($preset['registry'])

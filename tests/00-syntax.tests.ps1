@@ -88,6 +88,22 @@ foreach ($script in $referenced) {
 }
 Write-Host "workflow references: $($referenced -join ', ')"
 
+# ---- answer file template -------------------------------------------------------------
+# Both of these were found by actually booting the ISO in a VM, not by the pipeline: Setup
+# demands an install key (otherwise it stops on the "Product key" page and waits), and
+# FirstLogonCommands must name the payload or the first boot silently does nothing.
+$unattendTemplate = Join-Path $repo 'assets/autounattend.xml'
+$templateText = Get-Content -LiteralPath $unattendTemplate -Raw
+if ($templateText -notmatch '<ProductKey>') {
+    Write-Host '  FAIL autounattend.xml has no ProductKey: Setup will stop and prompt' -ForegroundColor Red
+    [void]$failures.Add('unattend:no-product-key')
+}
+if ($templateText -notmatch 'Windows\\Setup\\Provision\\FirstBoot\.ps1') {
+    Write-Host '  FAIL autounattend.xml does not call FirstBoot.ps1' -ForegroundColor Red
+    [void]$failures.Add('unattend:no-firstboot')
+}
+if ($failures.Count -eq 0) { Write-Host '  answer file template ok' }
+
 # ---- disk space is reclaimed before the gate that checks it ---------------------------
 # The runner's free space varies by a couple of GB between image revisions, so the 30 GB preflight
 # sits right at the boundary. The cleanup step has to come first, or the build fails on a full disk

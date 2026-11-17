@@ -25,9 +25,10 @@ image:
     - 'Windows\Web\Wallpaper'
     - 'Windows\Web\4K'
     - 'Windows\Web\Screen'
-  # 删除 WinRE（约 500 MB）。本镜像定位是虚拟机里的办公/测试环境，出问题直接重建，
-  # 不需要"重置此电脑"和自动修复。要恢复这项能力只能重装。
-  removeWinRE: true
+  # WinRE 不在构建期从 install.wim 里删：Setup 的 Downlevel 阶段要从 install.wim 提取
+  # \Windows\System32\Recovery\winre.wim 来构建 SafeOS，文件不在就直接失败
+  # （CExtractFilesFromWIM 0x80070003，界面报 "Windows 11 installation has failed"）。
+  # 所以移除动作放在首启：provision.commands 里的 reagentc /disable，见下。
 
 appx:
   # --- 消费级预装与推荐内容 ---
@@ -470,6 +471,14 @@ provision:
   # 首启执行的命令，按顺序。
   commands:
     - 'powercfg /hibernate off'
+    # WinRE 只能在装机后撤：构建期从 install.wim 删掉 winre.wim，Setup 的 SafeOS 阶段就提取
+    # 不到它（0x80070003），安装直接失败。这里先停用恢复环境，再接管 ACL 删掉镜像文件，
+    # 最终状态和原来"镜像里没有 WinRE"一致：没有重置此电脑、没有自动修复。
+    - 'reagentc /disable || exit /b 0'
+    - 'if exist C:\Windows\System32\Recovery\Winre.wim takeown /f C:\Windows\System32\Recovery\Winre.wim'
+    - 'if exist C:\Windows\System32\Recovery\Winre.wim icacls C:\Windows\System32\Recovery\Winre.wim /grant *S-1-5-32-544:F'
+    - 'if exist C:\Windows\System32\Recovery\Winre.wim del /f /q C:\Windows\System32\Recovery\Winre.wim'
+    - 'if exist C:\Recovery\WindowsRE rmdir /s /q C:\Recovery\WindowsRE'
 
   # 远程访问与本地提权。首启执行，OpenSSH 的两个 capability 载荷在 Win11 镜像内自带，
   # 不需要联网下载 FoD。

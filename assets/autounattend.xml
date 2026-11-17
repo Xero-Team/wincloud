@@ -127,6 +127,12 @@
         <AcceptEula>true</AcceptEula>
         <FullName>admin</FullName>
         <Organization>wincloud</Organization>
+        <!-- 没有这一段 Setup 会停在"Product key"页等输入，无人值守就地失效。镜像在
+             03-select-edition 已经裁成单版本，所以这里用该版本的通用安装密钥即可：
+             它只用来匹配版本、让 Setup 跳过该页面，不激活，装完仍是未激活状态。 -->
+        <ProductKey>
+          <Key>VK7JG-NPHTM-C97JM-9MPGT-3V66T</Key>
+        </ProductKey>
       </UserData>
     </component>
   </settings>

@@ -68,6 +68,10 @@ if (Test-Path -LiteralPath $unattendPath) {
     $raw = Get-Content -LiteralPath $unattendPath -Raw
     Add-Check -Name 'no unresolved tokens in answer file' -Passed (-not ($raw -match '\{\{[A-Z_]+\}\}'))
     Add-Check -Name 'FirstLogonCommands points at the payload' -Passed ($raw -match 'Windows\\Setup\\Provision\\FirstBoot\.ps1')
+    # Without a product key Setup stops on the "Product key" page and waits for input, which is
+    # exactly what the dockurr boot test hit. The key only selects the edition here; it does not
+    # activate anything.
+    Add-Check -Name 'product key present (Setup would otherwise prompt)' -Passed ($raw -match '<ProductKey>')
 }
 
 Write-Step 'Mounted image assertions'
@@ -116,6 +120,14 @@ try {
     $pruneFailed = @($service.pruned | Where-Object { $_.status -eq 'failed' })
     Add-Check -Name 'every declared prune completed' -Passed ($pruneFailed.Count -eq 0) `
         -Detail (($pruneFailed | ForEach-Object { "$($_.rule): $($_.detail)" }) -join '; ')
+
+    # The ninth build shipped an ISO that could not install: winre.wim had been pruned, and Setup's
+    # Downlevel phase extracts it from install.wim to build SafeOS (0x80070003). The file is a hard
+    # prerequisite of Setup, so its presence is now a build gate rather than a size optimization.
+    $winrePath = Join-Path $verifyDir 'Windows\System32\Recovery\Winre.wim'
+    $winrePresent = Test-Path -LiteralPath $winrePath
+    $winreMb = if ($winrePresent) { [math]::Round((Get-Item -LiteralPath $winrePath).Length / 1MB, 1) } else { 0 }
+    Add-Check -Name 'WinRE payload kept for Setup' -Passed $winrePresent -Detail "$winreMb MB (disabled at first boot instead)"
 
     # Offline installers are only useful if the bytes that land in the image are the bytes the
     # build downloaded, so each payload is rehashed from the serviced image.
