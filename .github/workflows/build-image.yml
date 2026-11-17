@@ -186,5 +186,5 @@ jobs:
           $assets += (Join-Path $env:BUILD_ROOT 'out\manifest.json')
           $assets += (Join-Path $env:BUILD_ROOT 'report\report.md')
 
-          gh release create $tag @assets --title "Windows $($env:WCB_RELEASE) $($env:WCB_EDITION) ($(Get-Date).ToString('yyyy-MM-dd'))" --notes-file (Join-Path $env:BUILD_ROOT 'report\report.md')
+          gh release create $tag @assets --title "Windows $($env:WCB_RELEASE) $($env:WCB_EDITION) ($((Get-Date).ToString('yyyy-MM-dd')))" --notes-file (Join-Path $env:BUILD_ROOT 'report\report.md')
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
