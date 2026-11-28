@@ -25,6 +25,12 @@ image:
     - 'Windows\Web\Wallpaper'
     - 'Windows\Web\4K'
     - 'Windows\Web\Screen'
+  # 纯色桌面图片。只留 Background 颜色不够：Windows 11 默认的桌面是 Spotlight，
+  # 首次登录后会把 WallPaper 改成 Spotlight 的图片（实测 HKCU 被写成 DesktopSpotlight\Assets\Images）。
+  # 所以构建时生成一张纯黑 PNG 放进首启 payload，新用户的 WallPaper 直接指向它。
+  # 文件落在 payload 而不是 Windows\Web：Windows\Web 下的 ACL 只允许 TrustedInstaller 写，
+  # 构建期在那里新建文件要额外接管权限，收益只是"路径好看"。
+  wallpaper: 'wincloud-black.png'
   # WinRE 不在构建期从 install.wim 里删：Setup 的 Downlevel 阶段要从 install.wim 提取
   # \Windows\System32\Recovery\winre.wim 来构建 SafeOS，文件不在就直接失败
   # （CExtractFilesFromWIM 0x80070003，界面报 "Windows 11 installation has failed"）。
@@ -60,10 +66,10 @@ appx:
   - match: 'MicrosoftTeams*'
 
   # --- 商店 ---
-  # 移除后无法从 Store 装回任何应用，恢复路径变成 winget/choco。默认关闭。
+  # 默认关闭：镜像里不留 Store。装软件统一走 provision.winget（首启阶段），
+  # 需要 GUI 商店时把这条 enabled 改 false 并重建。
   - id: Microsoft.WindowsStore
-    enabled: false
-    reason: 移除后没有 GUI 应用商店，恢复只能靠 winget/choco
+    reason: 默认关闭；软件安装统一走包管理器（winget）
 
   # --- Edge ---
   # 本 preset 已关闭 Windows Update，所以"更新会把 Edge 装回来"这条不再适用；关掉它的代价是
@@ -73,9 +79,10 @@ appx:
     reason: 移除后部分组件的默认浏览器行为变化，需要时可打开
 
   # --- OneDrive ---
-  - match: 'Microsoft.OneDrive*'
-    enabled: false
-    reason: 零售版里 OneDrive 是"按需预装"，移除收益小、首启提示变多
+  # 零售版里 OneDrive 不是 appx，而是 System32\OneDriveSetup.exe 按用户装出来的 Win32 程序
+  # （实测：Get-AppxPackage *OneDrive* 为空、System32\OneDriveSetup.exe 89 MB、进程跑在
+  # %LOCALAPPDATA%\Microsoft\OneDrive）。所以 appx 段删不掉它，卸载放在首启的
+  # provision.onedrive，见下。
 
 features:
   - name: Printing-XPSServices-Features
@@ -121,8 +128,8 @@ registry:
     type: dword
     value: 1
 
-  # 新用户默认：显示文件扩展名（DEFAULT hive 是新用户配置模板）
-  - hive: default
+  # 新用户默认：显示文件扩展名（user hive = C:\Users\Default\NTUSER.DAT，新用户配置模板）
+  - hive: user
     key: 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: HideFileExt
     type: dword
@@ -173,86 +180,117 @@ registry:
   #   type: dword
   #   value: 4
 
-  # --- 主题：深色模式 + 纯黑桌面（写进 DEFAULT hive，新用户默认生效） ---
-  - hive: default
+  # --- 主题：深色模式 + 纯黑桌面（写进 user hive，即新用户配置模板） ---
+  # 注意：System32\config\DEFAULT 是 HKEY_USERS\.DEFAULT，服务账号用，不是新用户模板；
+  # 新用户配置来自 C:\Users\Default\NTUSER.DAT。写错文件时构建和验证都会"成功"，
+  # 装完却是浅色主题 + 小组件 + Spotlight 壁纸。
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'
     name: AppsUseLightTheme
     type: dword
     value: 0
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'
     name: SystemUsesLightTheme
     type: dword
     value: 0
-  # 桌面背景色，RGB 三元组。壁纸文件已在 image.removePaths 里删掉，
-  # Windows 找不到壁纸就落到这个颜色上。
-  - hive: default
+  # 桌面背景色，RGB 三元组。壁纸文件已在 image.removePaths 里删掉，这张图缺失时回退到该颜色。
+  - hive: user
     key: 'Control Panel\Colors'
     name: Background
     type: string
     value: '0 0 0'
+  # 显式钉住壁纸文件与填充方式：WallpaperStyle=10 是"填充"，TileWallpaper=0 表示平铺关闭。
+  # 只改颜色不钉文件，Spotlight 会把自己的图片写回来。
+  - hive: user
+    key: 'Control Panel\Desktop'
+    name: WallPaper
+    type: string
+    value: 'C:\Windows\Setup\Provision\payload\wincloud-black.png'
+  - hive: user
+    key: 'Control Panel\Desktop'
+    name: WallpaperStyle
+    type: string
+    value: '10'
+  - hive: user
+    key: 'Control Panel\Desktop'
+    name: TileWallpaper
+    type: string
+    value: '0'
+  # 关掉桌面上的 Spotlight 收藏集（"了解此图片"图标与轮换壁纸）。组策略层面生效，用户改不回来。
+  - hive: user
+    key: 'SOFTWARE\Policies\Microsoft\Windows\CloudContent'
+    name: DisableSpotlightCollectionOnDesktop
+    type: dword
+    value: 1
+  # 桌面"获取有关提示的技巧"类订阅内容
+  - hive: user
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+    name: SubscribedContent-338389Enabled
+    type: dword
+    value: 0
 
   # --- 任务栏与资源管理器 ---
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: TaskbarDa
     type: dword
     value: 0
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: TaskbarMn
     type: dword
     value: 0
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: ShowTaskViewButton
     type: dword
     value: 0
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: ShowCopilotButton
     type: dword
     value: 0
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: ShowSyncProviderNotifications
     type: dword
     value: 0
   # 文件资源管理器默认打开"此电脑"，不是"主页/推荐"
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: LaunchTo
     type: dword
     value: 1
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: ShowSecondsInSystemClock
     type: dword
     value: 1
   # 锁屏上的 Spotlight 推荐内容
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
     name: RotatingLockScreenOverlayEnabled
     type: dword
     value: 0
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
     name: SubscribedContent-338387Enabled
     type: dword
     value: 0
 
   # 鼠标：关掉指针精度增强（鼠标加速）。RDP 里这个尤其影响手感。
-  - hive: default
+  - hive: user
     key: 'Control Panel\Mouse'
     name: MouseSpeed
     type: string
     value: '0'
-  - hive: default
+  - hive: user
     key: 'Control Panel\Mouse'
     name: MouseThreshold1
     type: string
     value: '0'
-  - hive: default
+  - hive: user
     key: 'Control Panel\Mouse'
     name: MouseThreshold2
     type: string
@@ -271,6 +309,13 @@ registry:
     name: DisableWindowsSpotlightFeatures
     type: dword
     value: 1
+  # 禁止 OneDrive 同步引擎运行：OneDriveSetup 与 OneDrive.exe 都读这个组策略键，
+  # 所以即使安装器还在，也不会再后台同步或弹"设置 OneDrive"。首启脚本负责实际卸载。
+  - hive: software
+    key: 'Policies\Microsoft\Windows\OneDrive'
+    name: DisableFileSyncNGSC
+    type: dword
+    value: 1
   # 搜索框不返回网页结果（中文系统上尤其明显）
   - hive: software
     key: 'Policies\Microsoft\Windows\Windows Search'
@@ -280,6 +325,41 @@ registry:
   - hive: software
     key: 'Policies\Microsoft\Windows\Windows Search'
     name: ConnectedSearchUseWeb
+    type: dword
+    value: 0
+  # 搜索亮点（搜索框里的节日图/推荐内容）。策略层关掉后设置里的开关会一并消失。
+  - hive: software
+    key: 'Policies\Microsoft\Windows\Windows Search'
+    name: EnableDynamicContentInWSB
+    type: dword
+    value: 0
+  # 文件资源管理器搜索框不显示历史推荐、也不记录输入
+  - hive: user
+    key: 'SOFTWARE\Policies\Microsoft\Windows\Explorer'
+    name: DisableSearchBoxSuggestions
+    type: dword
+    value: 1
+  # 开始菜单搜索不返回必应结果（与上面的 DisableWebSearch 是两层：一个是搜索服务，一个是入口）
+  - hive: user
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Search'
+    name: BingSearchEnabled
+    type: dword
+    value: 0
+  - hive: user
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Search'
+    name: CortanaConsent
+    type: dword
+    value: 0
+  # 设置 > 隐私和安全性 > 搜索权限里的"显示搜索亮点"开关
+  - hive: user
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\SearchSettings'
+    name: IsDynamicSearchBoxEnabled
+    type: dword
+    value: 0
+  # 开始菜单"推荐"区里的技巧/新应用/推广
+  - hive: user
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: Start_IrisRecommendations
     type: dword
     value: 0
   # 程序崩溃时不弹对话框，但仍写事件日志
@@ -402,27 +482,27 @@ registry:
   # --- 图形界面在 RDP 下的响应性 ---
   # 关掉拖动整窗、菜单等待、任务栏动画、列表透明与阴影：这些都是每帧要重绘的东西，
   # 通过 RDP 传就是带宽和延迟。
-  - hive: default
+  - hive: user
     key: 'Control Panel\Desktop'
     name: DragFullWindows
     type: string
     value: '0'
-  - hive: default
+  - hive: user
     key: 'Control Panel\Desktop'
     name: MenuShowDelay
     type: string
     value: '0'
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: TaskbarAnimations
     type: dword
     value: 0
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: ListviewAlphaSelect
     type: dword
     value: 0
-  - hive: default
+  - hive: user
     key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
     name: ListviewShadow
     type: dword
@@ -441,32 +521,44 @@ provision:
     - Microsoft.PowerToys
     - Microsoft.VisualStudioCode
     - 7zip.7zip
+    # 浏览器：Edge 由下面的 edge 段移除，依赖 WebView 的组件改用独立的运行时；
+    # 日常浏览用 Thorium（Chromium 分支，winget 清单里同时提供 user/machine 两种安装范围）。
+    - Microsoft.EdgeWebView2Runtime
+    - Alex313031.Thorium
+    # 运行时与工具也走 winget，不再在构建期下载安装包：
+    #   VC++ 运行时由 Microsoft 维护，版本跟随上游（14.x 覆盖 2015–2026）
+    #   MSYS2 的 winget 清单就是同一个 msys2-installer（默认装到 C:\msys64）
+    - Microsoft.VCRedist.2015+.x64
+    - MSYS2.MSYS2
+    # RAMMap 必须装在 machine scope：按需回收任务是 SYSTEM 跑的，user scope 的可移植包在
+    # SYSTEM 上下文里没有 PATH、也不在 Program Files 下。实测 machine scope 解到
+    # C:\Program Files\Sysinternals\RAMMap64.exe，正是 memory.reclaim.target 指的那个路径。
+    - id: Microsoft.Sysinternals.RAMMap
+      scope: machine
 
-  # 离线安装包：构建时下载并写进镜像，目标机首启安装时不需要联网。
-  # url 指向不可变发布时用 sha256 钉住；指向滚动别名时不钉，构建时实测哈希写进 manifest。
-  offline:
-    # VC++ 运行时。aka.ms/vc14 是滚动别名，跟随当前 VS 发布，因此不预置哈希。
-    # 需要 x86 运行时再追加一条 https://aka.ms/vc14/vc_redist.x86.exe。
-    - name: vcredist-x64
-      url: https://aka.ms/vc14/vc_redist.x64.exe
-      file: vc_redist.x64.exe
-      args: ['/install', '/quiet', '/norestart']
+  # 所有软件安装都走包管理器，所以这里没有离线安装包。段必须存在但为空：构建脚本按段存在与否
+  # 决定要不要下载，读者也能一眼看出"没有绕过 winget 的安装"。
+  # 需要 winget 没有的东西时往这里加：url 指向不可变发布就钉 sha256，指向滚动别名则不钉、
+  # 构建时实测哈希写进 manifest。
+  offline: []
 
-    # MSYS2。用带日期的发布 tag（不可变），所以钉住哈希。
-    # 静默参数来自 msys2-installer 的文档：in --confirm-command --accept-messages --root <path>
-    - name: msys2
-      url: https://github.com/msys2/msys2-installer/releases/download/2026-09-27/msys2-x86_64-20260927.exe
-      file: msys2-x86_64-20260927.exe
-      sha256: 416d506c839a2da4bc184eeec8cbaaf1055ee698618228c62dfc4232a6970f0e
-      args: ['in', '--confirm-command', '--accept-messages', '--root', 'C:/msys64']
+  # Edge 移除。用 he3als/EdgeRemover 的发布脚本（v1.9.5，不可变 tag 因此钉住哈希），
+  # 构建时下载进 payload，首启由 provision/Remove-Edge.ps1 按官方参数执行：
+  #   -UninstallEdge    走 Edge 自带卸载程序，不留残骸
+  #   -RemoveEdgeData   连用户数据一起删（干净镜像不需要迁移旧配置）
+  #   -NonInteractive   不弹 TUI，脚本可以在无人值守首启里跑
+  # WebView2 不是 Edge 的一部分，运行时会由 winget 单独装。
+  edge:
+    remove: true
+    url: https://github.com/he3als/EdgeRemover/releases/download/v1.9.5/RemoveEdge.ps1
+    file: RemoveEdge.ps1
+    sha256: 27fca33f8877b5c2a08fb8f452daa39e20494927338891ab36342bff35d87dbb
 
-    # RAMMap（Sysinternals）。从 zip 里只取 x64 那个 exe，run: false 表示首启不执行它，
-    # 它是给计划任务按需调用的。滚动下载地址，哈希构建时实测。
-    - name: rammap
-      url: https://download.sysinternals.com/files/RAMMap.zip
-      file: RAMMap.zip
-      extract: RAMMap64.exe
-      run: false
+  # OneDrive 卸载。它不是 appx（见上），首启由 provision/Remove-OneDrive.ps1 调它自己的
+  # OneDriveSetup.exe /uninstall，再清掉各配置文件的残留与 System32 下的安装器，
+  # 免得下次登录或 Store 渠道又把它装回来。同步引擎的组策略开关在 registry 段。
+  onedrive:
+    remove: true
 
   # 首启执行的命令，按顺序。
   commands:

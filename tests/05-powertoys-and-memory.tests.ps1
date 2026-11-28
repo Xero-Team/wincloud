@@ -67,13 +67,21 @@ Write-Host "reclaim: enabled=$($reclaim['enabled']) interval=$($reclaim['interva
 if ($reclaim['enabled'] -ne $true) { throw 'reclaim should be enabled' }
 if ([int]$reclaim['minFreePercent'] -ge 40) { throw 'threshold that high would clear the cache constantly' }
 
-# ---- RAMMap payload entry -----------------------------------------------------------
-$offline = @($provision['offline'])
-$rammap = $offline | Where-Object { [string]$_['name'] -eq 'rammap' }
-if (-not $rammap) { throw 'rammap payload entry missing' }
-Write-Host "rammap entry: extract=$($rammap['extract']) run=$($rammap['run']) url=$($rammap['url'])"
-if ([string]$rammap['extract'] -ne 'RAMMap64.exe') { throw 'rammap should extract the x64 binary' }
-if ($rammap['run'] -ne $false) { throw 'rammap must not be executed as an installer at first logon' }
+# ---- RAMMap install ----------------------------------------------------------------
+# RAMMap is no longer shipped as an offline zip: it comes from winget with machine scope, which is
+# what makes it visible to the SYSTEM scheduled task and lands it at the target path below.
+$wingetEntries = @($provision['winget'] | Where-Object { $_ })
+$rammap = $wingetEntries | Where-Object {
+    $_ -isnot [string] -and [string]$_['id'] -eq 'Microsoft.Sysinternals.RAMMap'
+} | Select-Object -First 1
+if (-not $rammap) { throw 'RAMMap winget entry missing' }
+Write-Host "rammap entry: id=$($rammap['id']) scope=$($rammap['scope'])"
+if ([string]$rammap['scope'] -ne 'machine') {
+    throw 'RAMMap must be installed with machine scope or SYSTEM cannot run it'
+}
+if ([string]$reclaim['target'] -ne 'C:\Program Files\Sysinternals\RAMMap64.exe') {
+    throw "reclaim target should match where machine-scope RAMMap lands, got '$($reclaim['target'])'"
+}
 
 # ---- reclaim worker -----------------------------------------------------------------
 $worker = Get-Content -LiteralPath (Join-Path $repo 'provision/Reclaim-Memory.ps1') -Raw

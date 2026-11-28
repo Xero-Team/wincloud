@@ -150,7 +150,7 @@ if ($parsed.name -ne 'DisableAntiSpyware') { throw "expected the value name, got
 
 $szLines = @(
     '',
-    'HKEY_LOCAL_MACHINE\WCB_DEFAULT\Control Panel\Colors',
+    'HKEY_LOCAL_MACHINE\WCB_USER\Control Panel\Colors',
     '    Background    REG_SZ    0 0 0',
     ''
 )

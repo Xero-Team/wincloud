@@ -50,8 +50,7 @@
 appx:
   - match: 'Microsoft.Bing*'          # 通配匹配
   - id: Microsoft.WindowsStore        # 精确匹配 DisplayName
-    enabled: false                    # 关闭，理由写进 reason
-    reason: 移除后没有 GUI 应用商店
+    reason: 默认关闭；软件安装统一走包管理器
 
 registry:                             # 离线 hive，开机前就已生效
   - hive: system
@@ -66,11 +65,9 @@ provision:                            # 目标机首启执行（CI 不开机）
     - Microsoft.Coreutils
     - Git.Git
     - JanDeDobbeleer.OhMyPosh
-  offline:                            # 构建时下载并写进镜像，首启安装不需要联网
-    - name: vcredist-x64
-      url: https://aka.ms/vc14/vc_redist.x64.exe
-      file: vc_redist.x64.exe
-      args: ['/install', '/quiet', '/norestart']
+    - id: Microsoft.Sysinternals.RAMMap   # 对象形式带安装选项
+      scope: machine                      # SYSTEM 计划任务要能看到它
+  offline: []                         # 空：安装全部走 winget
   commands:
     - 'netsh advfirewall firewall set rule group="remote desktop" new enable=Yes'
   shell:
@@ -82,12 +79,20 @@ provision:                            # 目标机首启执行（CI 不开机）
       core.longpaths: 'true'
 ```
 
-`offline` 每项要么给 `url`（构建时下载），要么给 `path`（仓库内已提交的文件，如 `payload/xxx.exe`）。
-`sha256` 可选：指向不可变发布（带日期的 tag）时钉住它；指向 `aka.ms` 这类滚动别名时不钉，
-构建会实测哈希并写进 `manifest.json` 与 `report/service.json`。
+`winget` 每项可以是清单 id 字符串，也可以是带安装选项的对象。目前只用到 `scope`：
+`Microsoft.Sysinternals.RAMMap` 必须 `machine`——按需回收任务是 SYSTEM 跑的，user scope 的可移植包
+在那个上下文里没有 PATH、也不在 Program Files 下（实测 machine scope 落在
+`C:\Program Files\Sysinternals\RAMMap64.exe`，正是 `memory.reclaim.target` 指的路径）。
 
-`registry` 段支持 `software` / `system` / `default` 三个 hive；`default` 是新用户配置模板，
-适合放"所有新用户都该有"的 Explorer 设置。
+`offline` 保留但默认为空：装软件统一走 winget。需要 winget 没有的东西时，每项要么给 `url`
+（构建时下载），要么给 `path`（仓库内已提交的文件，如 `payload/xxx.exe`）。`sha256` 可选：指向不可变
+发布（带日期的 tag）时钉住它；指向 `aka.ms` 这类滚动别名时不钉，构建会实测哈希并写进
+`manifest.json` 与 `report/service.json`。
+
+`registry` 段支持四个 hive：`software`（`SYSTEM`→`SOFTWARE`）、`system`、`default`
+（`System32\config\DEFAULT`，服务账号用的 `HKEY_USERS\.DEFAULT`）和 `user`
+（`Users\Default\NTUSER.DAT`，**新用户配置模板**）。所有"新用户都该有"的设置必须写 `user`：
+写进 `default` 也能成功、回读也一致，但交互用户永远不加载那个 hive，装完毫无效果。
 
 ## 首启阶段（`provision/FirstBoot.ps1`）
 
@@ -99,16 +104,15 @@ CI 不开机，所以需要活系统的部分都在目标机首次登录时执�
 `Microsoft.AppInstaller`。然后写一份 `settings.json`（关遥测、关交互、`disableInstallNotes`、
 来源自动更新间隔 5 分钟），键名取自 `aka.ms/winget-settings.schema.json`。
 
-目前的默认清单里有两个离线安装包：
+**安装全部走包管理器。** 首启不再下载任何安装包：VC++ 运行时、MSYS2、RAMMap 统统由 winget 装
+（`Microsoft.VCRedist.2015+.x64`、`MSYS2.MSYS2`、`Microsoft.Sysinternals.RAMMap`）。这样做的好处是
+版本跟着上游走、不用在仓库里维护哈希表；代价是首启必须联网，且 MSYS2 装的是 winget 清单的默认位置
+（`C:\msys64`），不再是自定义 `--root`。安装器返回 `3010`/`1641` 视为成功（待重启）。MSYS2 装完是基础
+包，`pacman -Syu` 之类的首次更新不在首启脚本里做——那一步会重写 core 包并要求重启 shell，放在装机阶段
+容易半途中断。
 
-| 载荷 | 来源 | 静默参数 | 哈希 |
-| --- | --- | --- | --- |
-| `vc_redist.x64.exe` | `aka.ms/vc14` 滚动别名 | `/install /quiet /norestart` | 构建时实测 |
-| `msys2-x86_64-20260927.exe` | msys2-installer 带日期 tag | `in --confirm-command --accept-messages --root C:/msys64` | `416d506c…` |
-
-两者都是 85 MB 和 19 MB 级别，会一起进镜像，构建产物体积和构建时长相应增加。安装器返回
-`3010`/`1641` 视为成功（待重启）。MSYS2 装完是基础包，`pacman -Syu` 之类的首次更新不在首启脚本里
-做——那一步会重写 core 包并要求重启 shell，放在装机阶段容易半途中断。
+仅存的非 winget 载荷是字体（`provision.fonts`）：Maple Mono NF 不在 winget 源里，它也不是"软件安装"而是
+随镜像分发的资产。
 
 ### 系统默认 shell、提示符与 git（`provision/Configure-Shell.ps1`）
 
@@ -128,10 +132,21 @@ CI 不开机，所以需要活系统的部分都在目标机首次登录时执�
 子目录，如果存在）**追加**到机器 PATH 末尾、跑一次 `--version` 验证。追加而不是前置，是为了不让
 coreutils 的 `sort` / `whoami` 盖掉 System32 里的同名工具，影响别的程序。
 
+**`which` 不在 coreutils 里。** GNU coreutils 从来没有这个工具（Debian 把它放在 debianutils），
+uutils 的实现同样没有，所以装完 coreutils 后 `which git` 依然报"无法识别"。脚本因此在
+`C:\Program Files\wincloud\bin` 生成一个两行的 `which.cmd`（`@echo off` + `where %*`）并把这个目录
+追加到机器 PATH：对 `which` 这个问题来说 `where.exe` 就是同一个答案。
+
 **oh-my-posh** 写进 `$PSHOME\profile.ps1`（AllUsersAllHosts，所有用户所有宿主都生效）。块用
 `# >>> wincloud oh-my-posh >>>` 标记包围，重复执行只替换自己，不会叠加。里面有
-`[Environment]::UserInteractive` 守卫，非交互会话不会加载提示符。主题从
-`POSH_THEMES_PATH`（MSI 会设置）或 `C:\Program Files\oh-my-posh\themes` 里找。
+`[Environment]::UserInteractive` 守卫，非交互会话不会加载提示符。
+
+主题位置按打包方式不同而不同：MSI/zip 版会设 `POSH_THEMES_PATH`、主题就在二进制旁边，而 winget 现在
+装的是 MSIX 包，**不设任何环境变量**，主题在 `C:\Program Files\WindowsApps\ohmyposh.cli_*\themes` 里，
+二进制只是 WindowsApps 下的别名。脚本依次试 `POSH_THEMES_PATH`、二进制相邻目录、`Program Files\oh-my-posh\themes`，
+最后用 `Get-AppxPackage ohmyposh.cli` 的 `InstallLocation` 定位（实测命中
+`...\ohmyposh.cli_33.4.1.0_x64__*/themes/jandedobbeleer.omp.json`）。一个都没找到时不给 `--config`，
+让 oh-my-posh 用它自带的同名默认主题，而不是让整个 shell 步骤失败。
 
 > 主题里的 Powerline 字形需要 Nerd Font 才能正常显示，字体不在本流水线安装范围内。
 
@@ -192,6 +207,11 @@ MouseButtonLock。**没列出来的模块保持 PowerToys 出厂默认**，不�
 模块名对不上时不会静默失败：DSC 返回非零就再问一次 `PowerToys.DSC.exe modules`，把该版本不认识的
 名字写进日志。
 
+DSC 的位置跟安装范围有关：winget 的 PowerToys 清单给的是 `PowerToysUserSetup`（按用户安装），
+`PowerToys.DSC.exe` 落在 `%LOCALAPPDATA%\PowerToys`，不在 `Program Files` 下。只查 `Program Files`
+会得到"PowerToys.DSC.exe not found; settings left untouched"——实测首版镜像就是这样，所有开关都没写进去。
+所以路径列表同时包含两处，并回落到一次递归搜索。
+
 ### 内存（`provision/Configure-Memory.ps1`）
 
 **分页文件**三档，默认 `adaptive`：按目标机实际内存算 `initial = min(8192, max(2048, RAM/8))`、
@@ -204,6 +224,9 @@ MouseButtonLock。**没列出来的模块保持 PowerToys 出厂默认**，不�
 **RAMMap 按需回收**：Sysinternals 的 RAMMap 由计划任务每 15 分钟调起，但**只有可用物理内存低于 10%
 才真正执行**（`-Ew -Es -Em -Et`）。无脑定时清 standby list 是把文件缓存扔掉，下一次读盘全部回落到磁盘，
 结果更慢。日志记录执行前后的可用内存和 RAMMap 退出码，所以"静默空转"是可发现的。
+
+RAMMap 由 winget 以 `scope: machine` 安装，落在 `C:\Program Files\Sysinternals\RAMMap64.exe`——计划任务
+以 SYSTEM 运行，user scope 的可移植包在那个上下文里既不在 PATH 也不在 Program Files 下。
 
 这是给宿主机内存吃紧时的兜底手段，不是常规调优项，preset 里 `memory.reclaim.enabled` 可以整体关掉。
 
@@ -224,16 +247,68 @@ MouseButtonLock。**没列出来的模块保持 PowerToys 出厂默认**，不�
 
 ### 主题：深色 + 纯黑桌面
 
-壁纸文件在构建阶段删掉，主题与背景色写进 `DEFAULT` hive（新用户配置模板），所以装完即生效：
+主题写进 `user` hive（`C:\Users\Default\NTUSER.DAT`），桌面则钉死到一张构建期生成的纯黑 PNG：
 
 | 设置 | 键 |
 | --- | --- |
 | 应用深色 | `Themes\Personalize\AppsUseLightTheme=0` |
 | 系统深色 | `Themes\Personalize\SystemUsesLightTheme=0` |
 | 纯黑桌面 | `Control Panel\Colors\Background='0 0 0'` |
+| 桌面壁纸文件 | `Control Panel\Desktop\WallPaper='C:\Windows\Setup\Provision\payload\wincloud-black.png'` |
+| 填充方式 | `WallpaperStyle='10'`（填充）、`TileWallpaper='0'` |
+| 关桌面 Spotlight | 策略 `CloudContent\DisableSpotlightCollectionOnDesktop=1` |
 | 不显示锁屏 | 策略 `Personalization\NoLockScreen=1` |
 
-壁纸文件不在时 Windows 会回退到 `Background` 颜色，所以"删素材 + 设背景色"是配套的两件事，缺一个都会留下一个白色或旧图的桌面。
+只设背景色不够：Windows 11 默认桌面走 Spotlight 收藏集，首次登录后会把用户的 `WallPaper`
+改成 `SystemApps\...\DesktopSpotlight\Assets\Images\image_2.jpg`。实测装机后 HKCU 就是这个值，
+配着浅色主题和小组件——三者都来自"设置写对了文件、但写错了 hive"。所以现在有三层：
+删掉壁纸素材、把用户的 `WallPaper` 指到随镜像分发的纯黑图、再用策略关掉桌面 Spotlight。
+
+壁纸落在首启 payload 里而不是 `Windows\Web`：那里的 ACL 只允许 TrustedInstaller 写，
+构建期新建文件要额外接管权限，收益只是路径好看。
+
+### 移除 Edge、装 WebView2 与 Thorium
+
+Edge 不是 DISM 能离线摘掉的组件——它由自己的 `setup.exe` 安装，唯一规范的做法是驱动同一个
+`setup.exe` 卸载。所以用 [he3als/EdgeRemover](https://github.com/he3als/EdgeRemover) 的发布脚本
+（`v1.9.5`，不可变 tag，因此钉住 sha256），构建时下载进 payload，首启由
+`provision/Remove-Edge.ps1` 执行官方参数：
+
+```
+-UninstallEdge -RemoveEdgeData -NonInteractive
+```
+
+`-NonInteractive` 会让 EdgeRemover 自己调用 `exit`，所以它跑在子 PowerShell 进程里，
+否则会把调用它的脚本一起结束。`Remove-Edge.ps1` 先校验 payload 哈希，跑完再检查
+`msedge.exe` 是否真的消失，两步都写进 `Provision.log`。
+
+**WebView2 运行时不是 Edge 的一部分**，单独由 winget 安装（`Microsoft.EdgeWebView2Runtime`）；
+浏览器换成 Thorium（`Alex313031.Thorium`，Chromium 分支）。两者都在 `provision.winget` 里，
+顺序上运行时先装。
+
+### 卸载 OneDrive
+
+OneDrive 在零售版里**不是 appx**：`Get-AppxPackage *OneDrive*` 为空，真正的安装器是
+`C:\Windows\System32\OneDriveSetup.exe`（89 MB），它在首次登录时按用户装到
+`%LOCALAPPDATA%\Microsoft\OneDrive`。所以 appx 段删不掉它——原来的 `match: 'Microsoft.OneDrive*'`
+永远 `no-match`，程序照装不误。现在分两层：
+
+- 构建期：`registry` 段写 `Policies\Microsoft\Windows\OneDrive\DisableFileSyncNGSC=1`，同步引擎与
+  "设置 OneDrive" 提示都不会启动。
+- 首启：`provision/Remove-OneDrive.ps1` 依次做三件事——跑 `OneDriveSetup.exe /uninstall`
+  （厂商卸载器，唯一会清 HKCR/HKLM 注册项的方式）、按路径杀掉从 OneDrive 目录里跑的所有进程
+  （26.x 拆成 `OneDrive.exe`、`OneDrive.Sync.Service.exe`、`OneDriveWidgetHost.exe`，按名字匹配会漏）、
+  再 `takeown` + `icacls` 后删掉残留目录与 System32/SysWOW64 下的安装器。
+
+删安装器是关键一步：没有它，下次登录、Store 渠道更新或就地升级都会把 OneDrive 装回来。
+实测首次跑会卡在 `adal.dll` 拒绝访问——因为用户目录的 ACL 与残留进程；补上按路径停进程与
+takeown 后完整通过（无进程、无目录、无安装器）。
+
+### 关闭 Microsoft Store
+
+`appx` 段默认移除 `Microsoft.WindowsStore`（`id` 精确匹配 DisplayName），配合"软件安装统一走 winget"
+的约定：镜像里没有 GUI 商店，装东西写进 `provision.winget` 或用 `winget install`。需要商店时把那一条
+`enabled` 改 `false` 重建。
 
 ### 关掉 Defender、Windows Update、WinRE，以及 TCP 调优
 
@@ -283,6 +358,10 @@ Nagle 是**每接口**设置，而接口 GUID 只有在机器启动后才存在�
 | `ShowSyncProviderNotifications=0` | 关 OneDrive 广告式提示 |
 | `MouseSpeed/MouseThreshold*=0` | 关指针精度增强，RDP 下手感明显更好 |
 | 搜索策略 `DisableWebSearch=1` | 本地搜索结果不再混入必应网页结果 |
+| 搜索亮点策略 `EnableDynamicContentInWSB=0` | 搜索框和搜索主页不再显示节日图/推荐内容 |
+| `DisableSearchBoxSuggestions=1` | 资源管理器搜索框不显示历史推荐、也不记录输入 |
+| `BingSearchEnabled=0` / `IsDynamicSearchBoxEnabled=0` | 入口层再关一次必应结果与"显示搜索亮点"开关 |
+| `Start_IrisRecommendations=0` | 开始菜单"推荐"区不再显示技巧/新应用/推广 |
 | `NoLockScreen=1` | 跳过锁屏，直接到登录 |
 | `DontShowUI=1`（WER） | 崩溃不弹窗，但仍写事件日志 |
 
@@ -365,15 +444,15 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 | --- | --- |
 | `00-syntax` | 解析所有 `.ps1`/`.psm1` 与 YAML；preset 段完整性；workflow 与 `FirstBoot` 引用的脚本是否真的存在 |
 | `01-preset-parsing` | preset 各段能否被构建脚本正确取出、Appx 规则匹配语义、注册表 hive 分组 |
-| `02-payload-staging` | 载荷条目结构、文件名推导、深色主题等注册表值的合法性 |
-| `03-shell-config` | JSONC 剥离器（Terminal 的 settings.json 带注释）、git 键名带点的取值、winget 顺序 |
-| `04-fonts-and-access` | 字体字重选择、family 名、SSH/防火墙/sudo 配置、access 必须在 shell 之前 |
-| `05-powertoys-and-memory` | PowerToys 开关分配与 DSC 载荷、分页文件公式在 4–64 GB 各档、RAMMap 开关与阈值守卫 |
+| `02-payload-staging` | 载荷条目结构、文件名推导、`offline` 必须为空（安装走 winget）、winget 覆盖 VC++/MSYS2/RAMMap 与 RAMMap 的 `scope: machine` |
+| `03-shell-config` | JSONC 剥离器（Terminal 的 settings.json 带注释）、git 键名带点的取值、winget 顺序（字符串与对象两种条目） |
+| `04-fonts-and-access` | 字体字重选择、family 名、SSH/防火墙/sudo 配置、Edge 与 OneDrive 卸载顺序在 access 之前 |
+| `05-powertoys-and-memory` | PowerToys 开关分配与 DSC 载荷、分页文件公式在 4–64 GB 各档、RAMMap 的 machine scope 与阈值守卫 |
 | `06-dism-and-theme` | `image:` 段三个开关、三条 removePaths、空 REG_SZ 守卫、`prune < optimize < commit` 顺序 |
 | `07-hardening` | Defender/WU 的 14+6 条注册表项、防火墙未被误关、TCP 调优键与拒绝项、`Configure-Network` 的网络顺序、注册表回读解析与比对的真实行为 |
 
-`WINCLOUD_TEST_CACHE` 指向存有 `msys2-installer.exe`、`maple-nf.zip` 的目录时，会把 preset 里钉住的
-哈希与实际发布的资产比对；不给就跳过那两条，不会误报失败。
+`WINCLOUD_TEST_CACHE` 指向存有 `maple-nf.zip` 的目录时，会把 preset 里钉住的哈希与实际发布的资产比对；
+不给就跳过那一条，不会误报失败。
 
 `.github/workflows/validate.yml` 在每次 push/PR 上跑这套检查（`ubuntu-latest`，秒级完成），
 所以"改完 preset 才在 Windows 上发现 YAML 合并成一行"这种问题不会走到烘焙流水线。

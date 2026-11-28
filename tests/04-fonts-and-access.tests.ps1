@@ -95,6 +95,44 @@ Write-Host "ordering: access at $accessIndex, shell at $shellIndex"
 if ($accessIndex -lt 0 -or $shellIndex -lt 0) { throw 'FirstBoot does not call both configuration scripts' }
 if ($accessIndex -gt $shellIndex) { throw 'access configuration must run before shell configuration' }
 
+# ---- Edge removal --------------------------------------------------------------------
+# EdgeRemover is driven through the switches its own help documents, from a child process (it calls
+# `exit` itself under -NonInteractive), and before the shell step so Explorer restarts do not
+# interrupt later configuration.
+$removeEdge = Get-Content -LiteralPath (Join-Path $repo 'provision/Remove-Edge.ps1') -Raw
+foreach ($needle in @('-UninstallEdge', '-RemoveEdgeData', '-NonInteractive')) {
+    if (-not $removeEdge.Contains($needle)) { throw "Remove-Edge.ps1 does not pass $needle" }
+}
+if ($removeEdge -notmatch '& \$powershell @arguments') {
+    throw 'Remove-Edge.ps1 must run EdgeRemover in a child process'
+}
+if (-not ($removeEdge -match '-File')) { throw 'Remove-Edge.ps1 does not invoke the payload script by path' }
+$edgeIndex = $firstBoot.IndexOf("Remove-Edge.ps1'")
+Write-Host "ordering: edge at $edgeIndex, access at $accessIndex"
+if ($edgeIndex -lt 0) { throw 'FirstBoot does not call Remove-Edge.ps1' }
+if ($edgeIndex -gt $accessIndex) { throw 'Edge removal must run before access configuration' }
+if ($firstBoot -notmatch '\$config\.edge\.remove') {
+    throw 'FirstBoot does not gate Edge removal on provision.edge.remove'
+}
+
+# ---- OneDrive removal ----------------------------------------------------------------
+# OneDrive is a Win32 per-user install, not an appx, so the only removal path is its own
+# OneDriveSetup.exe. Assert the script drives that uninstaller and that the first-boot order keeps
+# it next to the Edge removal, before anything that could re-prompt for sign-in.
+$removeOneDrive = Join-Path $repo 'provision/Remove-OneDrive.ps1'
+if (-not (Test-Path -LiteralPath $removeOneDrive)) { throw 'provision/Remove-OneDrive.ps1 is missing' }
+$oneDriveText = Get-Content -LiteralPath $removeOneDrive -Raw
+foreach ($needle in @('OneDriveSetup.exe', '/uninstall', 'takeown.exe', 'DisableFileSync')) {
+    if (-not $oneDriveText.Contains($needle)) { throw "Remove-OneDrive.ps1 does not handle $needle" }
+}
+if (-not ($preset['provision']['onedrive']['remove'] -eq $true)) {
+    throw 'provision.onedrive.remove should be true'
+}
+$oneDriveIndex = $firstBoot.IndexOf("Remove-OneDrive.ps1'")
+if ($oneDriveIndex -lt 0) { throw 'FirstBoot does not call Remove-OneDrive.ps1' }
+if ($oneDriveIndex -gt $accessIndex) { throw 'OneDrive removal must run before access configuration' }
+Write-Host "ordering: onedrive at $oneDriveIndex, edge at $edgeIndex"
+
 # ---- the checker must look where the build writes ------------------------------------
 # The seventh run failed verification on six fonts and one feature, neither because the image was
 # wrong: fonts are staged under payload\fonts (04 stages them there and Configure-Shell reads them

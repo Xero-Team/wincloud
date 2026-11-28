@@ -95,7 +95,22 @@ try {
     Add-Check -Name 'Configure-Memory.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Memory.ps1'))
     Add-Check -Name 'Configure-Network.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Network.ps1'))
     Add-Check -Name 'Reclaim-Memory.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Reclaim-Memory.ps1'))
+    Add-Check -Name 'Remove-Edge.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Remove-Edge.ps1'))
+    Add-Check -Name 'Remove-OneDrive.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Remove-OneDrive.ps1'))
     Add-Check -Name 'provision.json embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'provision.json'))
+
+    # The desktop asset is referenced by the WallPaper registry value, so a build that wrote the
+    # value but not the file ships a profile pointing at nothing (Windows then falls back to the
+    # Spotlight collection it was meant to replace).
+    if ($service.wallpaper) {
+        $wallpaperRelative = ([string]$service.wallpaper.path) -replace '^[A-Za-z]:\\', ''
+        $wallpaperEmbedded = Join-Path $verifyDir $wallpaperRelative
+        Add-Check -Name 'desktop wallpaper embedded' -Passed (Test-Path -LiteralPath $wallpaperEmbedded) -Detail $wallpaperRelative
+        if (Test-Path -LiteralPath $wallpaperEmbedded) {
+            $wallpaperSha = Get-Sha256 -Path $wallpaperEmbedded
+            Add-Check -Name 'desktop wallpaper unchanged' -Passed ($wallpaperSha -eq $service.wallpaper.sha256) -Detail "sha256=$wallpaperSha"
+        }
+    }
 
     # Fonts are shipped as files; a face name in Terminal settings is useless without them.
     foreach ($font in @($service.fonts)) {
@@ -166,7 +181,15 @@ try {
         if ($embedded.powerToys) { $accessBits += "powertoys=$(@($embedded.powerToys.enabled.PSObject.Properties).Count)" }
         if ($embedded.memory) { $accessBits += "pagefile=$($embedded.memory.pagefile.mode)" }
         if ($embedded.network) { $accessBits += "network=$(@($embedded.network.PSObject.Properties).Count) groups" }
+        if ($embedded.edge) { $accessBits += "edge=$($embedded.edge.file)" }
         Add-Check -Name 'access configuration embedded' -Passed ($accessBits.Count -gt 0) -Detail ($accessBits -join ' ')
+
+        # A configured removal whose payload did not ship would fail at first logon, after the
+        # image is already installed. Catch it here instead.
+        if ($embedded.edge) {
+            $edgeRelative = ([string]$embedded.edge.script) -replace '^[A-Za-z]:\\', ''
+            Add-Check -Name 'Edge removal payload embedded' -Passed (Test-Path -LiteralPath (Join-Path $verifyDir $edgeRelative)) -Detail $edgeRelative
+        }
 
         # Every declared offline installer must resolve to a file that actually shipped.
         foreach ($item in @($embedded.offline)) {

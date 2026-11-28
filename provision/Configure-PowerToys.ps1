@@ -12,8 +12,10 @@
     the preset keeps its shipped default, which is why the preset only lists the modules worth
     caring about.
 
-    DSC lives on the machine-wide install path; if it is missing (an older PowerToys), this step
-    reports it and leaves settings alone rather than guessing at the JSON layout.
+    DSC ships inside the PowerToys install directory. winget installs PowerToys per user by default,
+    which puts it under %LOCALAPPDATA%; a machine-wide install puts it under Program Files. Both are
+    searched. If it is missing (an older PowerToys), this step reports it and leaves settings alone
+    rather than guessing at the JSON layout.
 #>
 [CmdletBinding()]
 param(
@@ -44,13 +46,18 @@ if (-not $config.powerToys) {
 $failures = New-Object System.Collections.ArrayList
 Write-PowerToysLog '=== PowerToys configuration start ==='
 
+$searchRoots = @('C:\Program Files\PowerToys')
+if ($env:LOCALAPPDATA) { $searchRoots += (Join-Path $env:LOCALAPPDATA 'PowerToys') }
+
 $dsc = @(
     'C:\Program Files\PowerToys\PowerToys.DSC.exe',
-    'C:\Program Files\PowerToys\DSC\PowerToys.DSC.exe'
-) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    'C:\Program Files\PowerToys\DSC\PowerToys.DSC.exe',
+    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'PowerToys\PowerToys.DSC.exe' }),
+    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'PowerToys\DSC\PowerToys.DSC.exe' })
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 
 if (-not $dsc) {
-    $found = Get-ChildItem -Path 'C:\Program Files\PowerToys' -Filter 'PowerToys.DSC.exe' -Recurse -ErrorAction SilentlyContinue |
+    $found = Get-ChildItem -Path $searchRoots -Filter 'PowerToys.DSC.exe' -Recurse -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($found) { $dsc = $found.FullName }
 }

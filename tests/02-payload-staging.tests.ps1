@@ -26,29 +26,43 @@ foreach ($rule in $offlineRules) {
     if ($isInstaller -and $args.Count -eq 0) { throw "entry $name has no args" }
 }
 
-# The MSYS2 pin must match the release asset it claims to pin. The asset is immutable, so a
-# mismatch here means the preset would fail the build rather than install something unexpected.
-$msys = $offlineRules | Where-Object { [string]$_['name'] -eq 'msys2' }
-# Optional cross-check: verify the pin against a local copy of the asset when one is available.
-# Set WINCLOUD_TEST_CACHE to the directory holding the downloaded installers/zips.
-$cacheDir = if ($env:WINCLOUD_TEST_CACHE) { $env:WINCLOUD_TEST_CACHE } else { [System.IO.Path]::GetTempPath() }
-$localCopy = Join-Path $cacheDir 'msys2-installer.exe'
-if (Test-Path -LiteralPath $localCopy) {
-    $actual = Get-Sha256 -Path $localCopy
-    Write-Host "msys2 asset sha256: $actual"
-    if ($actual -ne ([string]$msys['sha256']).ToLowerInvariant()) {
-        throw "preset pin does not match the downloaded asset (pinned $($msys['sha256']))"
-    }
-    Write-Host 'msys2 pin matches the downloaded release asset'
-} else {
-    Write-Host 'local msys2 asset not present, pin not cross-checked'
+# Every software install goes through a package manager, so the preset must not smuggle a manual
+# installer back in through the offline section. Fonts are assets, not installs, and stay in
+# provision.fonts.
+if ($offlineRules.Count -gt 0) {
+    $names = @($offlineRules | ForEach-Object { [string]$_['name'] }) -join ', '
+    throw "provision.offline should stay empty while installs go through winget, found: $names"
 }
 
-# A rolling alias must stay unpinned, otherwise every monthly build fails on a hash change.
-$vc = $offlineRules | Where-Object { [string]$_['name'] -eq 'vcredist-x64' }
-if ((Test-Key -Object $vc -Key 'sha256') -and $vc['sha256']) {
-    throw 'vcredist entry is pinned, but aka.ms/vc14 is a rolling alias'
+# The packages that used to be downloaded installers must be present in the winget list instead.
+# RAMMap additionally needs machine scope: the reclaim task runs as SYSTEM, and a per-user portable
+# package is invisible there (verified: machine scope lands at C:\Program Files\Sysinternals\RAMMap64.exe).
+$wingetEntries = @($provision['winget'] | Where-Object { $_ })
+$wingetIds = @($wingetEntries | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_['id'] } })
+foreach ($required in @('Microsoft.VCRedist.2015+.x64', 'MSYS2.MSYS2', 'Microsoft.Sysinternals.RAMMap')) {
+    if ($wingetIds -notcontains $required) { throw "missing winget package: $required" }
 }
+$rammap = $wingetEntries | Where-Object { $_ -isnot [string] -and [string]$_['id'] -eq 'Microsoft.Sysinternals.RAMMap' } |
+    Select-Object -First 1
+if (-not $rammap) { throw 'RAMMap entry must be an object carrying its install scope' }
+if ([string]$rammap['scope'] -ne 'machine') {
+    throw "RAMMap needs scope: machine so SYSTEM can run it, got '$($rammap['scope'])'"
+}
+Write-Host "winget installs: $($wingetIds -join ', ')"
+
+# The EdgeRemover script comes from a tagged (immutable) release, so it has to be pinned: a rolling
+# link there would let the first-boot uninstall run different bytes than the build report records.
+$edge = $provision['edge']
+if (-not $edge) { throw 'provision.edge section missing' }
+if ($edge['remove'] -ne $true) { throw 'provision.edge.remove should be true' }
+if (-not (Test-Key -Object $edge -Key 'sha256') -or -not $edge['sha256']) {
+    throw 'provision.edge is not pinned; the release tag is immutable so it must be'
+}
+if ([string]$edge['sha256'] -notmatch '^[0-9a-f]{64}$') { throw 'provision.edge pinned hash is not a sha256' }
+if ([string]$edge['url'] -notmatch '/releases/download/v\d') {
+    throw "provision.edge url is not a tagged release: $($edge['url'])"
+}
+Write-Host "edge: $($edge['file']) pinned to $($edge['sha256'])"
 
 # File name derivation must survive a URL without an explicit 'file'.
 foreach ($sample in @(

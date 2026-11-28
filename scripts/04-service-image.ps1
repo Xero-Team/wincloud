@@ -57,6 +57,12 @@ $pruneResults = New-Object System.Collections.ArrayList
 # servicing fails before that point (strict mode rejects an unassigned read).
 $bootOptimize = 'not-run'
 
+# A 2x2 solid-black PNG (68 bytes). Windows fills the screen with it when WallpaperStyle is 10,
+# so the desktop is black even before the shell ever draws a favourite colour. Shipping an asset
+# is deliberate: with no WallPaper file, Windows 11 lets the Spotlight collection write its own
+# rotating image into the user profile, which is exactly what the build is trying to prevent.
+$solidBlackPng = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR42mNgQAYAAA4AATo1BFYAAAAASUVORK5CYII='
+
 function Add-Result {
     param($List, [string]$Rule, [string]$Status, [string]$Detail = '')
     [void]$List.Add([pscustomobject]@{ rule = $Rule; status = $Status; detail = $Detail })
@@ -218,6 +224,30 @@ Copy-Item -Path (Join-Path $RepoRoot 'provision\*.ps1') -Destination $stagingDir
 $provision = if (Test-Key -Object $preset -Key 'provision') { $preset['provision'] } else { $null }
 $payloadFiles = New-Object System.Collections.ArrayList
 $offlineEntries = New-Object System.Collections.ArrayList
+$wallpaperRecord = $null
+
+# ---- desktop wallpaper --------------------------------------------------------------
+# Generated, not downloaded: a solid colour has no upstream to pin, and the bytes are this
+# repository's intent. It lands in the payload so the in-image path is exactly the WallPaper
+# value the preset declares.
+$wallpaperSetting = if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'wallpaper')) { [string]$imageConfig['wallpaper'] } else { '' }
+if ($wallpaperSetting) {
+    $wallpaperFile = Join-Path (Join-Path $stagingDir 'payload') $wallpaperSetting
+    New-Directory -Path (Split-Path -Parent $wallpaperFile)
+    [System.IO.File]::WriteAllBytes($wallpaperFile, [Convert]::FromBase64String($solidBlackPng))
+    $wallpaperSha = Get-Sha256 -Path $wallpaperFile
+    $wallpaperBytes = (Get-Item -LiteralPath $wallpaperFile).Length
+    $wallpaperPath = "C:\Windows\Setup\Provision\payload\$wallpaperSetting"
+    $wallpaperRecord = [pscustomobject]@{ file = $wallpaperSetting; path = $wallpaperPath; sha256 = $wallpaperSha; sizeBytes = $wallpaperBytes }
+    [void]$payloadFiles.Add([pscustomobject]@{
+        name = 'wallpaper'; file = $wallpaperSetting; path = $wallpaperPath
+        sha256 = $wallpaperSha; sizeBytes = $wallpaperBytes
+        origin = [pscustomobject]@{ kind = 'generated' }
+    })
+    Write-Detail "wallpaper generated: $wallpaperSetting ($wallpaperBytes bytes, sha256=$wallpaperSha)"
+} else {
+    Write-Detail 'no image.wallpaper in preset, desktop falls back to the background colour'
+}
 
 $offlineRules = @()
 if ($provision -and (Test-Key -Object $provision -Key 'offline')) { $offlineRules = @($provision['offline']) }
@@ -304,6 +334,30 @@ foreach ($rule in $offlineRules) {
     Write-Detail "staged: $fileName ($([math]::Round($sizeBytes / 1MB, 1)) MB) run=$runEntry"
 }
 
+# ---- edge removal payload ------------------------------------------------------------
+# The removal itself is a first-boot action: it drives Edge's own setup.exe, which only exists on
+# a running system. The script it drives is downloaded and hash-checked here so a release cannot
+# change the bytes between build time and first logon.
+$edgeConfig = if ($provision -and (Test-Key -Object $provision -Key 'edge')) { $provision['edge'] } else { $null }
+$edgeRecord = $null
+if ($edgeConfig -and (Test-Key -Object $edgeConfig -Key 'remove') -and [bool]$edgeConfig['remove']) {
+    $edgeUrl = [string]$edgeConfig['url']
+    if (-not $edgeUrl) { throw 'edge section has remove=true but no url for the removal script' }
+    $edgeFile = if (Test-Key -Object $edgeConfig -Key 'file') { [string]$edgeConfig['file'] } else { Split-Path -Leaf ([System.Uri]$edgeUrl).AbsolutePath }
+    $edgePinned = if (Test-Key -Object $edgeConfig -Key 'sha256') { [string]$edgeConfig['sha256'] } else { '' }
+    $edgeStaged = Join-Path (Join-Path $stagingDir 'payload') $edgeFile
+    $edgeDownload = Get-VerifiedDownload -Url $edgeUrl -Path $edgeStaged -Sha256 $edgePinned
+    $edgePath = "C:\Windows\Setup\Provision\payload\$edgeFile"
+    $edgeRecord = [pscustomobject]@{ script = $edgePath; file = $edgeFile; sha256 = $edgeDownload.sha256; origin = [pscustomobject]@{ kind = 'download'; url = $edgeUrl; pinned = $edgeDownload.pinned } }
+    [void]$payloadFiles.Add([pscustomobject]@{
+        name = 'edgeremover'; file = $edgeFile; path = $edgePath
+        sha256 = $edgeDownload.sha256; sizeBytes = $edgeDownload.sizeBytes
+        origin = $edgeRecord.origin
+    })
+    Add-Result $payloadResults $edgeFile 'staged' "sha256=$($edgeDownload.sha256) run=false"
+    Write-Detail "staged: $edgeFile ($([math]::Round($edgeDownload.sizeBytes / 1KB, 1)) KB) for first-boot Edge removal"
+}
+
 # ---- fonts ---------------------------------------------------------------------------
 # Fonts ship as individual TTF files, not as the release archive: the archive is 21 MB for a
 # handful of usable weights, and shipping it would only be unpacked again at first logon.
@@ -381,6 +435,8 @@ $provisionConfig = [pscustomobject]@{
     powerToys = if ($provision -and (Test-Key -Object $provision -Key 'powertoys')) { $provision['powertoys'] } else { $null }
     memory   = if ($provision -and (Test-Key -Object $provision -Key 'memory')) { $provision['memory'] } else { $null }
     network  = if ($provision -and (Test-Key -Object $provision -Key 'network')) { $provision['network'] } else { $null }
+    edge     = $edgeRecord
+    onedrive = if ($provision -and (Test-Key -Object $provision -Key 'onedrive')) { $provision['onedrive'] } else { $null }
     commands = @(if ($provision -and (Test-Key -Object $provision -Key 'commands')) { $provision['commands'] } else { @() })
 }
 Write-JsonFile -Path (Join-Path $stagingDir 'provision.json') -InputObject $provisionConfig
@@ -474,7 +530,13 @@ try {
 
     # ---- offline registry ----------------------------------------------------------
     Write-Step 'Offline registry'
-    $hiveFiles = @{ software = 'SOFTWARE'; system = 'SYSTEM'; default = 'DEFAULT' }
+    # `default` is System32\config\DEFAULT (HKEY_USERS\.DEFAULT, used by service accounts);
+    # `user` is the new-user profile template. Per-user settings belong in `user`: writing them
+    # to `default` succeeds and reads back clean, but no interactive user ever loads that hive.
+    $hiveFiles = @{
+        software = 'SOFTWARE'; system = 'SYSTEM'; default = 'DEFAULT'
+        user     = 'Users\Default\NTUSER.DAT'
+    }
     $registryRules = Get-Section $preset 'registry'
     if ($registryRules.Count -gt 0) {
         foreach ($group in ($registryRules | Group-Object { ([string]$_['hive']).ToLowerInvariant() })) {
@@ -659,6 +721,8 @@ Write-JsonFile -Path (Join-Path $reportDir 'service.json') -InputObject ([pscust
     payloadFiles = @($payloadFiles)
     fonts        = @($fontRecords)
     pruned       = @($pruneResults)
+    wallpaper    = $wallpaperRecord
+    edge         = $edgeRecord
     image        = if ($imageConfig) { $imageConfig } else { $null }
     optimizeBoot = $bootOptimize
     wim          = [pscustomobject]@{ sizeBytes = (Get-Item -LiteralPath $wimPath).Length; sha256 = Get-Sha256 -Path $wimPath }

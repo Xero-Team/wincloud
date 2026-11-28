@@ -205,6 +205,27 @@ function Register-Coreutils {
     return $coreutils
 }
 
+function Register-WhichShim {
+    param([string]$Directory = 'C:\Program Files\wincloud\bin')
+
+    # `which` is not a coreutils utility (GNU coreutils never had one; Debian ships it in
+    # debianutils), so installing uutils' coreutils does not make `which git` work. where.exe
+    # is part of Windows and answers the same question, so the shim is one line. A .cmd file
+    # resolves from cmd, PowerShell and any other process that searches PATH.
+    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+    $shim = Join-Path $Directory 'which.cmd'
+    $content = "@echo off`r`nwhere %*`r`n"
+    $existing = if (Test-Path -LiteralPath $shim) { Get-Content -LiteralPath $shim -Raw } else { '' }
+    if ($existing -ne $content) {
+        Set-Content -LiteralPath $shim -Value $content -Encoding ascii -NoNewline
+        Write-ConfigLog "which shim written: $shim"
+    } else {
+        Write-ConfigLog "which shim already present: $shim"
+    }
+    Add-MachinePathEntry -Directory $Directory
+    return $shim
+}
+
 function Register-OhMyPosh {
     param($ShellConfig, [string]$PwshPath)
 
@@ -214,21 +235,44 @@ function Register-OhMyPosh {
     if (-not $posh) { throw 'oh-my-posh.exe not found after winget install' }
     Write-ConfigLog "oh-my-posh: $posh"
 
-    $themesPath = $env:POSH_THEMES_PATH
-    if (-not $themesPath -or -not (Test-Path -LiteralPath $themesPath)) {
-        $themesPath = Join-Path (Split-Path -Parent (Split-Path -Parent $posh)) 'themes'
+    # Theme locations differ by packaging: MSI/zip publish POSH_THEMES_PATH and keep themes next to
+    # the binary, while the MSIX package (what winget installs now) publishes no variable at all and
+    # ships themes inside C:\Program Files\WindowsApps\<package>\themes. The exe itself is reached
+    # through the WindowsApps alias, so its own path says nothing about where the package lives.
+    $themeCandidates = New-Object System.Collections.ArrayList
+    if ($env:POSH_THEMES_PATH) { [void]$themeCandidates.Add($env:POSH_THEMES_PATH) }
+    [void]$themeCandidates.Add((Join-Path (Split-Path -Parent $posh) 'themes'))
+    [void]$themeCandidates.Add((Join-Path (Split-Path -Parent (Split-Path -Parent $posh)) 'themes'))
+    [void]$themeCandidates.Add('C:\Program Files\oh-my-posh\themes')
+    $appx = Get-AppxPackage -Name 'ohmyposh.cli' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($appx -and $appx.InstallLocation) {
+        [void]$themeCandidates.Add((Join-Path $appx.InstallLocation 'themes'))
     }
-    if (-not (Test-Path -LiteralPath $themesPath)) {
-        throw "oh-my-posh themes directory not found (looked for POSH_THEMES_PATH and $themesPath)"
+    $themesPath = @($themeCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) | Select-Object -First 1
+    if ($themesPath) {
+        Write-ConfigLog "oh-my-posh themes: $themesPath"
+    } else {
+        Write-ConfigLog "oh-my-posh themes directory not found (looked in: $($themeCandidates -join '; '))"
     }
-    Write-ConfigLog "oh-my-posh themes: $themesPath"
 
     $themeName = if ($ShellConfig.ohMyPosh -and $ShellConfig.ohMyPosh.theme) { [string]$ShellConfig.ohMyPosh.theme } else { 'jandedobbeleer.omp.json' }
-    $themePath = if (Test-Path -LiteralPath $themeName) { $themeName } else { Join-Path $themesPath $themeName }
-    if (-not (Test-Path -LiteralPath $themePath)) {
-        throw "oh-my-posh theme not found: $themePath"
+    $themePath = ''
+    if (Test-Path -LiteralPath $themeName) {
+        $themePath = $themeName
+    } elseif ($themesPath -and (Test-Path -LiteralPath (Join-Path $themesPath $themeName))) {
+        $themePath = Join-Path $themesPath $themeName
     }
-    Write-ConfigLog "oh-my-posh theme: $themePath"
+
+    # Without --config oh-my-posh loads its own default theme, which is the same
+    # jandedobbeleer.omp.json the preset asks for. Failing the whole shell step because a packaging
+    # change moved a JSON file would cost the prompt for no reason, so the fallback is used and
+    # logged instead.
+    $initArguments = if ($themePath) { "--config '$themePath'" } else { '' }
+    if ($themePath) {
+        Write-ConfigLog "oh-my-posh theme: $themePath"
+    } else {
+        Write-ConfigLog "oh-my-posh theme '$themeName' not found, falling back to the built-in default"
+    }
 
     # AllUsersAllHosts profile: applies to every user and every host, which is what "system
     # default prompt" means here. Existing content is preserved and the block is delimited so
@@ -245,7 +289,7 @@ function Register-OhMyPosh {
         '# Interactive shells only: a prompt must never slow down or break a script.',
         "if ([Environment]::UserInteractive -and `$Host.Name -eq 'ConsoleHost') {",
         "    if (Test-Path '$posh') {",
-        "        (& '$posh' init pwsh --config '$themePath') | Invoke-Expression",
+        "        (& '$posh' init pwsh $initArguments) | Invoke-Expression",
         '    }',
         '}',
         $end
@@ -444,6 +488,11 @@ if ($shell.coreutils) {
         Write-ConfigLog "coreutils setup failed: $($_.Exception.Message)"
         [void]$failures.Add('coreutils')
     }
+}
+
+try { $null = Register-WhichShim } catch {
+    Write-ConfigLog "which shim failed: $($_.Exception.Message)"
+    [void]$failures.Add('which')
 }
 
 if ($shell.ohMyPosh) {

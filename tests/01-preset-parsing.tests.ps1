@@ -47,7 +47,8 @@ Write-Host "`nappx: removed=$(($removed | Sort-Object -Unique) -join ', ')"
 Write-Host "appx: skipped=$(($skipped | Sort-Object -Unique) -join ', ')"
 Write-Host "appx: no-match count=$($noMatch.Count)"
 if ($removed -notcontains 'Microsoft.BingNews') { throw 'wildcard rule failed to match BingNews' }
-if ($removed -contains 'Microsoft.WindowsStore') { throw 'disabled rule still removed Store' }
+# The Store is off by default now: all software installs go through winget at first logon.
+if ($removed -notcontains 'Microsoft.WindowsStore') { throw 'preset keeps the Store, which it should remove' }
 if ($removed -contains 'Microsoft.MicrosoftEdge.Stable') { throw 'disabled rule still removed Edge' }
 if ($removed -contains 'Microsoft.Paint') { throw 'preset removes Paint, which it should not' }
 
@@ -62,7 +63,9 @@ foreach ($group in ((Get-Section $preset 'registry') | Group-Object { ([string]$
 }
 foreach ($hive in $types.Keys) { Write-Host "registry hive '$hive': $($types[$hive]) values" }
 foreach ($hive in $types.Keys) {
-    if (@('software', 'system', 'default') -notcontains $hive) { throw "hive '$hive' is not one of software/system/default" }
+    if (@('software', 'system', 'default', 'user') -notcontains $hive) {
+        throw "hive '$hive' is not one of software/system/default/user"
+    }
 }
 Write-Host "Convert-RegType dword -> $(Convert-RegType -Type 'dword')"
 

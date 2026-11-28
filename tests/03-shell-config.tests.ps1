@@ -88,11 +88,38 @@ foreach ($key in $gitKeys) {
 }
 
 # ---- winget ordering ----------------------------------------------------------------
-$winget = @($preset['provision']['winget'])
+# An entry is either the manifest id or an object carrying install options, so compare ids.
+$wingetEntries = @($preset['provision']['winget'] | Where-Object { $_ })
+$winget = @($wingetEntries | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_['id'] } })
 Write-Host "winget order: $($winget -join ' -> ')"
 if ($winget[0] -ne 'Microsoft.PowerShell') { throw 'PowerShell must be installed first: coreutils needs pwsh 7.4+' }
 foreach ($required in @('Microsoft.Coreutils', 'Git.Git', 'JanDeDobbeleer.OhMyPosh')) {
     if ($winget -notcontains $required) { throw "missing winget package: $required" }
 }
+foreach ($id in $winget) {
+    if (-not $id) { throw 'winget entry without an id' }
+}
+
+# ---- browser packages ----------------------------------------------------------------
+# Edge is removed at first logon, so the WebView2 runtime and the replacement browser both have to
+# come from winget; neither is part of the Windows image.
+foreach ($required in @('Microsoft.EdgeWebView2Runtime', 'Alex313031.Thorium')) {
+    if ($winget -notcontains $required) { throw "missing browser package: $required" }
+}
+$edgeIndex = [array]::IndexOf([object[]]$winget, 'Microsoft.EdgeWebView2Runtime')
+$thoriumIndex = [array]::IndexOf([object[]]$winget, 'Alex313031.Thorium')
+if ($edgeIndex -gt $thoriumIndex) { throw 'WebView2 runtime should be installed before the browser' }
+Write-Host "browser: webview2 at $edgeIndex, thorium at $thoriumIndex"
+
+# ---- which shim ----------------------------------------------------------------------
+# uutils coreutils does not implement `which`; the shell step has to provide it or the promised
+# `which git` keeps failing. Assert the shim is generated, delegates to where.exe, and is called.
+$shellScript = Get-Content -LiteralPath (Join-Path $repo 'provision/Configure-Shell.ps1') -Raw
+if ($shellScript -notmatch 'function Register-WhichShim') { throw 'Configure-Shell has no which shim' }
+if ($shellScript -notmatch 'which\.cmd') { throw 'which shim is not written as a .cmd file' }
+if ($shellScript -notmatch 'where %\*') { throw 'which shim does not delegate to where.exe' }
+$callMatch = [regex]::Match($shellScript, '(?m)^try \{ \$\S+ = Register-WhichShim \} catch')
+if (-not $callMatch.Success) { throw 'which shim is never called from the shell step' }
+Write-Host 'which shim: which.cmd -> where.exe, directory appended to machine PATH'
 
 Write-Host "`nALL SHELL CHECKS PASSED"

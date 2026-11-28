@@ -37,13 +37,93 @@ function Find-Reg {
 
 $personalize = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 foreach ($name in @('AppsUseLightTheme', 'SystemUsesLightTheme')) {
-    $entry = Find-Reg -Hive 'default' -Key $personalize -Name $name
+    $entry = Find-Reg -Hive 'user' -Key $personalize -Name $name
     if (-not $entry) { throw "dark mode entry missing: $name" }
     if ([string]$entry['value'] -ne '0') { throw "$name should be 0, got $($entry['value'])" }
 }
-$background = Find-Reg -Hive 'default' -Key 'Control Panel\Colors' -Name 'Background'
+$background = Find-Reg -Hive 'user' -Key 'Control Panel\Colors' -Name 'Background'
 if (-not $background) { throw 'black background entry missing' }
 if ([string]$background['value'] -ne '0 0 0') { throw "background should be '0 0 0', got '$($background['value'])'" }
+
+# Per-user settings must target the profile template (Users\Default\NTUSER.DAT). Writing them to
+# System32\config\DEFAULT succeeds and reads back clean, but no interactive user loads that hive -
+# the observed install shipped a light theme, widgets and a Spotlight wallpaper because of it.
+$service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
+if ($service -notmatch "user\s*=\s*'Users\\Default\\NTUSER\.DAT'") {
+    throw '04 does not map hive user to Users\Default\NTUSER.DAT'
+}
+foreach ($entry in $registry) {
+    $hive = [string]$entry['hive']
+    if (@('software', 'system', 'default', 'user') -notcontains $hive) { throw "unknown hive '$hive'" }
+}
+
+# ---- desktop wallpaper --------------------------------------------------------------
+# The wallpaper is pinned to a file, not left to the Background colour: with no WallPaper value
+# Windows 11 lets the Spotlight collection write its own rotating image into the profile.
+$wallpaper = Find-Reg -Hive 'user' -Key 'Control Panel\Desktop' -Name 'WallPaper'
+if (-not $wallpaper) { throw 'WallPaper value missing; desktop would fall back to Spotlight' }
+$wallpaperName = [string]$image['wallpaper']
+if (-not $wallpaperName) { throw 'image.wallpaper missing from preset' }
+$expectedPath = "C:\Windows\Setup\Provision\payload\$wallpaperName"
+if ([string]$wallpaper['value'] -ne $expectedPath) {
+    throw "WallPaper should point at the shipped asset '$expectedPath', got '$($wallpaper['value'])'"
+}
+foreach ($pair in @(@('WallpaperStyle', '10'), @('TileWallpaper', '0'))) {
+    $entry = Find-Reg -Hive 'user' -Key 'Control Panel\Desktop' -Name $pair[0]
+    if (-not $entry) { throw "desktop entry missing: $($pair[0])" }
+    if ([string]$entry['value'] -ne $pair[1]) { throw "$($pair[0]) should be $($pair[1]), got '$($entry['value'])'" }
+}
+$spotlight = Find-Reg -Hive 'user' -Key 'SOFTWARE\Policies\Microsoft\Windows\CloudContent' -Name 'DisableSpotlightCollectionOnDesktop'
+if (-not $spotlight -or [string]$spotlight['value'] -ne '1') {
+    throw 'DisableSpotlightCollectionOnDesktop should be 1: Spotlight would overwrite the wallpaper'
+}
+
+# ---- OneDrive -------------------------------------------------------------------------
+# OneDrive is not an appx in the retail image, so an appx rule for it silently no-matches while the
+# program stays installed. The removal is a first-boot step driven by the preset's onedrive section,
+# and the sync engine is blocked by policy at build time.
+$oneDrivePolicy = Find-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\OneDrive' -Name 'DisableFileSyncNGSC'
+if (-not $oneDrivePolicy -or [string]$oneDrivePolicy['value'] -ne '1') {
+    throw 'DisableFileSyncNGSC should be 1 so the sync engine cannot start'
+}
+$oneDriveAppx = @(@($preset['appx']) | Where-Object {
+    [string]$_['match'] -like '*OneDrive*' -or [string]$_['id'] -like '*OneDrive*'
+})
+if ($oneDriveAppx.Count -gt 0) {
+    throw 'appx section still lists OneDrive, which never matches: removal happens at first boot'
+}
+Write-Host 'onedrive: policy pinned, removal at first boot'
+
+# The shipped bytes have to be a real PNG, otherwise the desktop silently stays on the fallback.
+$pngMatch = [regex]::Match($service, "\`$solidBlackPng\s*=\s*'([A-Za-z0-9+/=]+)'")
+if (-not $pngMatch.Success) { throw '04 has no embedded wallpaper PNG' }
+$pngBytes = [Convert]::FromBase64String($pngMatch.Groups[1].Value)
+$signature = [byte[]](0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+for ($i = 0; $i -lt $signature.Count; $i++) {
+    if ($pngBytes[$i] -ne $signature[$i]) { throw 'embedded wallpaper is not a PNG' }
+}
+if (-not $service.Contains("[Convert]::FromBase64String(`$solidBlackPng)")) {
+    throw '04 does not write the embedded PNG into the payload'
+}
+Write-Host "wallpaper: $wallpaperName ($($pngBytes.Length) bytes PNG) -> $expectedPath"
+
+# ---- search recommendations and Start recommendations -------------------------------
+$searchPolicies = [ordered]@{
+    'software|Policies\Microsoft\Windows\Windows Search|EnableDynamicContentInWSB'                 = '0'
+    'user|SOFTWARE\Policies\Microsoft\Windows\Explorer|DisableSearchBoxSuggestions'                = '1'
+    'user|SOFTWARE\Microsoft\Windows\CurrentVersion\Search|BingSearchEnabled'                      = '0'
+    'user|SOFTWARE\Microsoft\Windows\CurrentVersion\SearchSettings|IsDynamicSearchBoxEnabled'      = '0'
+    'user|SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced|Start_IrisRecommendations'   = '0'
+}
+foreach ($spec in $searchPolicies.Keys) {
+    $parts = $spec -split '\|'
+    $entry = Find-Reg -Hive $parts[0] -Key $parts[1] -Name $parts[2]
+    if (-not $entry) { throw "search recommendation entry missing: $($parts[2])" }
+    if ([string]$entry['value'] -ne $searchPolicies[$spec]) {
+        throw "$($parts[2]) should be $($searchPolicies[$spec]), got '$($entry['value'])'"
+    }
+}
+Write-Host "search recommendations: $($searchPolicies.Count) values pinned"
 $lock = Find-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Personalization' -Name 'NoLockScreen'
 if (-not $lock) { throw 'NoLockScreen policy missing' }
 

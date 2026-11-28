@@ -39,6 +39,13 @@ function Write-ProvisionLog {
     Add-Content -LiteralPath $LogPath -Value $line -Encoding utf8
 }
 
+# A winget entry is either the manifest id or an object carrying install options.
+function Get-WingetId {
+    param($Entry)
+    if ($Entry -is [string]) { return $Entry }
+    return [string]$Entry.id
+}
+
 function Resolve-Winget {
     $command = Get-Command winget.exe -ErrorAction SilentlyContinue
     if ($command) { return $command.Source }
@@ -170,17 +177,25 @@ $winget = $null
 if ($wingetPackages.Count -gt 0) {
     $winget = Initialize-Winget -WaitSeconds $WingetWaitSeconds
     if (-not $winget) {
-        foreach ($package in $wingetPackages) { [void]$failures.Add("winget:$package") }
+        foreach ($package in $wingetPackages) { [void]$failures.Add("winget:$(Get-WingetId $package)") }
     }
 }
 
 foreach ($package in $wingetPackages) {
     if (-not $winget) { break }
+    # An entry is either the manifest id or an object that adds install options. scope matters:
+    # a per-user portable package is invisible to a SYSTEM scheduled task, so RAMMap has to be
+    # installed machine-wide to land under Program Files.
+    $id = Get-WingetId $package
+    $scope = if ($package -isnot [string] -and $package.scope) { [string]$package.scope } else { '' }
+    $arguments = @('install', '--id', $id, '--exact', '--silent', '--disable-interactivity',
+        '--accept-package-agreements', '--accept-source-agreements')
+    if ($scope) { $arguments += @('--scope', $scope) }
+
     $installed = $false
     for ($attempt = 1; $attempt -le $WingetRetries -and -not $installed; $attempt++) {
-        Write-ProvisionLog "winget install $package (attempt $attempt/$WingetRetries)"
-        $output = & $winget install --id $package --exact --silent --disable-interactivity `
-            --accept-package-agreements --accept-source-agreements 2>&1
+        Write-ProvisionLog "winget install $id$(if ($scope) { " --scope $scope" }) (attempt $attempt/$WingetRetries)"
+        $output = & $winget @arguments 2>&1
         $code = $LASTEXITCODE
         $output | ForEach-Object { Write-ProvisionLog "  $_" }
         if ($code -eq 0) {
@@ -193,8 +208,8 @@ foreach ($package in $wingetPackages) {
         }
     }
     if (-not $installed) {
-        Write-ProvisionLog "winget failed: $package"
-        [void]$failures.Add("winget:$package")
+        Write-ProvisionLog "winget failed: $id"
+        [void]$failures.Add("winget:$id")
     }
 }
 
@@ -234,6 +249,42 @@ foreach ($item in @($config.offline)) {
     } catch {
         Write-ProvisionLog "offline install failed: $label - $($_.Exception.Message)"
         [void]$failures.Add("offline:$label")
+    }
+}
+
+# ---- Edge removal ---------------------------------------------------------------------
+# Before the access and shell steps: removal drives Edge's own setup.exe, which restarts shell
+# processes, and nothing after this point should race with that.
+$edgeScript = Join-Path (Split-Path -Parent $ConfigPath) 'Remove-Edge.ps1'
+if ((Test-Path -LiteralPath $edgeScript) -and $config.edge -and $config.edge.remove) {
+    Write-ProvisionLog '--- Edge removal ---'
+    try {
+        & $edgeScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'Edge removal reported failures, see log above'
+            [void]$failures.Add('edge')
+        }
+    } catch {
+        Write-ProvisionLog "Edge removal threw: $($_.Exception.Message)"
+        [void]$failures.Add('edge')
+    }
+}
+
+# ---- OneDrive removal -----------------------------------------------------------------
+# Right after Edge: both are vendor uninstallers that a user could otherwise be prompted to run,
+# and both are quick. Nothing later depends on either being present.
+$oneDriveScript = Join-Path (Split-Path -Parent $ConfigPath) 'Remove-OneDrive.ps1'
+if ((Test-Path -LiteralPath $oneDriveScript) -and $config.onedrive -and $config.onedrive.remove) {
+    Write-ProvisionLog '--- OneDrive removal ---'
+    try {
+        & $oneDriveScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'OneDrive removal reported failures, see log above'
+            [void]$failures.Add('onedrive')
+        }
+    } catch {
+        Write-ProvisionLog "OneDrive removal threw: $($_.Exception.Message)"
+        [void]$failures.Add('onedrive')
     }
 }
 
