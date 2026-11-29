@@ -92,6 +92,55 @@ foreach ($needle in @('netsh.exe int tcp set global timestamps=', 'netsh.exe int
 if ($script -notmatch 'Get-NetAdapter') { throw 'Configure-Network.ps1 must enumerate live adapters' }
 if ($script -match 'Interfaces\\\{[0-9a-fA-F-]+\}') { throw 'Configure-Network.ps1 must not hardcode an interface GUID' }
 
+# NetBIOS is per-interface too, and the NetBT key is named Tcpip_<GUID> rather than the bare GUID
+# the Tcpip stack uses. Getting that wrong writes to a key nothing reads, so assert on the shape.
+if ($network['netbios']['enabled'] -ne $true) { throw 'netbios should be disabled per adapter' }
+foreach ($needle in @('NetbiosOptions', 'Tcpip_')) {
+    if ($script -notmatch [regex]::Escape($needle)) { throw "Configure-Network.ps1 is missing $needle" }
+}
+if ($script -notmatch 'NetbiosOptions.*-Value 2') { throw 'NetbiosOptions must be set to 2 (disabled)' }
+# The value has to be read back like Nagle is: a write that the stack ignores must not report success.
+if ($script -notmatch '(?s)NetbiosOptions\b.*failures\.Add') {
+    throw 'Configure-Network.ps1 does not record a NetBIOS readback failure'
+}
+$lmhosts = Find-Reg -Hive 'system' -Key 'ControlSet001\Services\NetBT\Parameters' -Name 'EnableLMHOSTS'
+if (-not $lmhosts) { throw 'the preset does not disable the global LMHOSTS lookup' }
+if ([int]$lmhosts['value'] -ne 0) { throw "EnableLMHOSTS should be 0, got $($lmhosts['value'])" }
+Write-Host 'network: NetBIOS off per adapter, LMHOSTS off in the image'
+
+# ---- privacy consent -----------------------------------------------------------------
+# Capability-level deny rather than per-app: on a test image any app reading these should get Deny.
+# Both hives are required - the machine default covers new installs, the user template covers the
+# layer that OOBE and per-user consent writes to.
+$consentCapabilities = @('webcam', 'microphone', 'location', 'contacts', 'chat', 'email',
+    'appointments', 'phoneCall', 'radios')
+$consentRules = @($preset['registry'] | Where-Object {
+        [string]$_['key'] -like '*CapabilityAccessManager\ConsentStore\*'
+    })
+Write-Host "consent: $($consentRules.Count) rules over $($consentCapabilities.Count) capabilities"
+if ($consentRules.Count -ne ($consentCapabilities.Count * 2)) {
+    throw "expected two ConsentStore rules per capability, got $($consentRules.Count)"
+}
+foreach ($capability in $consentCapabilities) {
+    foreach ($hive in @('software', 'user')) {
+        $match = @($consentRules | Where-Object {
+                [string]$_['hive'] -eq $hive -and [string]$_['key'] -like "*\ConsentStore\$capability"
+            })
+        if ($match.Count -ne 1) {
+            throw "ConsentStore\$capability has $($match.Count) rules in hive '$hive', expected exactly 1"
+        }
+        if ([string]$match[0]['name'] -ne 'Value') { throw "ConsentStore\$capability must write the 'Value' value" }
+        if ([string]$match[0]['type'] -ne 'string') { throw "ConsentStore\$capability must be REG_SZ" }
+        if ([string]$match[0]['value'] -ne 'Deny') { throw "ConsentStore\$capability must be Deny" }
+    }
+}
+# These are opt-in: they default off and are switched on by a profile group, so a future preset that
+# does not want camera denial is one group away rather than an edit to nine rule pairs.
+if (@($consentRules | Where-Object { $_['enabled'] -ne $false }).Count -gt 0) {
+    throw 'ConsentStore rules must default to disabled'
+}
+Write-Host 'privacy: camera/mic/location/contacts/chat/mail/calendar/calls/radios denied in both hives'
+
 # ---- FirstBoot ordering -------------------------------------------------------------
 $firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
 $networkIndex = $firstBoot.IndexOf("Configure-Network.ps1'")

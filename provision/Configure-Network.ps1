@@ -13,9 +13,12 @@
       * Nagle off per adapter - TcpAckFrequency=1 / TCPNoDelay=1 makes interactive traffic
                                 (RDP input, office app clicks) leave immediately, at the cost of
                                 more, smaller packets
+      * NetBIOS off per adapter - NetbiosOptions=2 stops the legacy name-resolution broadcaster.
+                                The global EnableLMHOSTS half of that story is a machine-hive value
+                                and is written into the image by the preset instead.
 
-    Nagle is per-interface, so it is written for every physical adapter at first logon rather than
-    baked into the image: interface GUIDs do not exist until the machine has booted.
+    Nagle and NetBIOS are both per-interface, so they are written for every adapter at first logon
+    rather than baked into the image: interface GUIDs do not exist until the machine has booted.
 #>
 [CmdletBinding()]
 param(
@@ -110,6 +113,42 @@ if ($config.network.nagle -and $config.network.nagle.enabled) {
         }
     }
     Write-NetworkLog 'note: Nagle settings apply to new connections; existing sessions keep the old behaviour until they reconnect'
+}
+
+# ---- NetBIOS over TCP/IP per adapter ------------------------------------------------
+# The interface key under NetBT is `Tcpip_<GUID>`, not the bare GUID the Tcpip stack uses, so this
+# block cannot reuse the key it computed above. Both are discovered from live adapters: the keys do
+# not exist until the interface has been enumerated by the driver.
+if ($config.network.netbios -and $config.network.netbios.enabled) {
+    $netbtKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
+    $adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+    if ($adapters.Count -eq 0) {
+        $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue)
+    }
+    Write-NetworkLog "netbios: adapters considered: $($adapters.Count)"
+
+    if (-not (Test-Path -LiteralPath $netbtKey)) {
+        Write-NetworkLog 'netbios: NetBT\Parameters\Interfaces is absent (NetBIOS may already be unbound)'
+    }
+
+    foreach ($adapter in $adapters) {
+        $guid = $adapter.InterfaceGuid
+        if (-not $guid) { continue }
+        $key = Join-Path $netbtKey "Tcpip_$guid"
+        if (-not (Test-Path -LiteralPath $key)) {
+            Write-NetworkLog "  no NetBT interface key for $($adapter.Name) ($guid), skipped"
+            continue
+        }
+        try {
+            New-ItemProperty -LiteralPath $key -Name 'NetbiosOptions' -Value 2 -PropertyType DWord -Force | Out-Null
+            $value = (Get-ItemProperty -LiteralPath $key -Name 'NetbiosOptions').NetbiosOptions
+            Write-NetworkLog "  $($adapter.Name): NetbiosOptions=$value"
+            if ($value -ne 2) { [void]$failures.Add("netbios:$($adapter.Name)") }
+        } catch {
+            Write-NetworkLog "  $($adapter.Name) failed: $($_.Exception.Message)"
+            [void]$failures.Add("netbios:$($adapter.Name)")
+        }
+    }
 }
 
 if ($failures.Count -eq 0) {

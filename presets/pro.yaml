@@ -65,9 +65,9 @@ toggles:
 
   profiles:
     # 当前产物：既有配置 + 直接从 DeekOS 清单里筛出来、有机制支撑的调优与服务禁用。
-    vm-dev: [deekos-safe, deekos-services, windows-update-on]
+    vm-dev: [deekos-safe, deekos-services, privacy-deny, windows-update-on]
     # 再加上代价明确的那批（关时间同步 / IPv6 过渡 / CD-ROM 文件系统…），只在明确需要时用。
-    vm-dev-max: [deekos-safe, deekos-services, deekos-risky, windows-update-on]
+    vm-dev-max: [deekos-safe, deekos-services, privacy-deny, deekos-risky, windows-update-on]
     # 反向组合：把删掉/关掉的东西全部打开，用于对比"原版长什么样"。
     stock-like: [keep-apps, keep-defender, keep-windows-update, keep-winre, keep-wallpapers, keep-onedrive-setup]
 
@@ -85,6 +85,13 @@ toggles:
     deekos-risky:
       # 按风险等级选，不按 id 前缀选：写上 risk: risky 的规则自动进组，漏改组合的机会就没有了。
       enable: ['risk:risky']
+
+    # 隐私权限：按能力一律拒绝（摄像头/麦克风/位置/联系人/聊天/邮件/日程/拨号/无线电）。
+    # 通配选择器命中 registry 段里所有 ConsentStore 规则，两条 hive 一起翻。
+    # 开头的 `*` 同时盖住 hive 与 `hive/` 那条斜线，所以 software 与 user 两层一起选中；
+    # 尾部必须是 `\*`（值名分隔符）而不是 `/*`——写成后者一条也匹配不到。
+    privacy-deny:
+      enable: ['registry:*\ConsentStore\*']
 
     # 默认保留 Windows Update：目标机自己收补丁，首启也要靠 WU 在线补装语言包（镜像里没有 FoD）。
     # 只关"禁用更新"这五项，NoAutoRebootWithLoggedOnUsers（有人登录时不强制重启）不受影响。
@@ -247,6 +254,132 @@ registry:
     type: dword
     value: 1
 
+  # --- 隐私权限：按能力一律拒绝（ConsentStore） ---
+  # 这里不是"按应用授权"，而是"按能力"关总闸：任何应用读摄像头/麦克风/位置都拿到 Deny。
+  # 两层都要写。HKLM\SOFTWARE 是机器默认，HKCU（写进 NTUSER.DAT 新用户模板）是用户层；
+  # 用户层已有值时以用户层为准，而 OOBE 会给部分能力写出 Allow。04 会把 user hive 的规则在
+  # 首启再写一遍到活的 HKCU，所以模板被覆盖也不会漏掉。
+  # 默认关闭，由 toggles.groups.privacy-deny 的 'registry:*/ConsentStore/*' 一条通配打开。
+  # 要单独放开某一项，用 toggles.disable 里的 registry 选择器（toggles.json 里有完整字符串）。
+  #
+  # 摄像头
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  # 麦克风
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  # 位置
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  # 联系人
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\contacts'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\contacts'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  # 聊天（短信/聊天记录）
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\chat'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\chat'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  # 邮件
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\email'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\email'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  # 日程
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\appointments'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\appointments'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  # 拨号
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\phoneCall'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\phoneCall'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  # 无线电（应用改 Wi-Fi/蓝牙开关）
+  - hive: software
+    key: 'Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\radios'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+  - hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\radios'
+    name: Value
+    type: string
+    value: 'Deny'
+    enabled: false
+
   # 新用户默认：显示文件扩展名（user hive = C:\Users\Default\NTUSER.DAT，新用户配置模板）
   - hive: user
     key: 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
@@ -274,6 +407,15 @@ registry:
   - hive: software
     key: 'Policies\Microsoft\Windows\DeliveryOptimization'
     name: DODownloadMode
+    type: dword
+    value: 0
+
+  # LMHOSTS 查询：老式的基于文件的 NetBIOS 名称解析，本机没有 LMHOSTS 文件在用。
+  # 逐接口的 NetbiosOptions 不在这里 —— 键路径带网卡 GUID，只有开机后才存在，
+  # 所以它在 provision.network.netbios，见下。
+  - hive: system
+    key: 'ControlSet001\Services\NetBT\Parameters'
+    name: EnableLMHOSTS
     type: dword
     value: 0
 
@@ -1239,6 +1381,12 @@ provision:
     nagle:
       # 按接口关 Nagle（TcpAckFrequency=1 / TCPNoDelay=1）：
       # RDP 与办公套件的点击事件立即出包，代价是包数略增
+      enabled: true
+    netbios:
+      # 逐接口关 NetBIOS over TCP/IP（NetbiosOptions=2）与 LMHOSTS 查询。
+      # 和 Nagle 同理：键路径里带网卡 GUID，只有机器启动后才存在，所以只能首启写。
+      # 全局的 EnableLMHOSTS 在 preset 的 registry 段里，构建期就生效。
+      # 代价：依赖 NetBIOS 的旧式名称解析与共享发现失效（SMB 走 445 端口不受影响）。
       enabled: true
 
   # 系统默认 shell / 提示符 / git 基线。由 provision/Configure-Shell.ps1 在首启最后执行，

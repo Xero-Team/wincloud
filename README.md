@@ -104,12 +104,13 @@ preset 里的每一条——appx、可选功能、按需功能、注册表值、
 toggles:
   active: [vm-dev]                       # 本构建选哪些套餐
   profiles:                              # 套餐 = 组合的组合
-    vm-dev: [deekos-safe, deekos-services]
-    vm-dev-max: [deekos-safe, deekos-services, deekos-risky]
+    vm-dev: [deekos-safe, deekos-services, privacy-deny]
+    vm-dev-max: [deekos-safe, deekos-services, privacy-deny, deekos-risky]
     stock-like: [keep-apps, keep-defender, keep-winre, keep-wallpapers]
   groups:
     deekos-services: { enable: ['id:dsvc-*'] }
     deekos-risky:    { enable: ['risk:risky'] }
+    privacy-deny:    { enable: ['registry:*\ConsentStore\*'] }
     keep-winre:      { disable: ['command:*reagentc*'] }
   disable: ['appx:Microsoft.WindowsStore']   # 最后一道单项覆盖
 ```
@@ -423,17 +424,23 @@ takeown 后完整通过（无进程、无目录、无安装器）。
 **Windows 防火墙（`Mpssvc`）保持开启**。Defender 与防火墙是两件事，关掉防火墙会让 RDP/SSH 暴露面不受控，
 而防火墙对性能没有可测影响。`tests/07-hardening` 里有一条断言专门防止顺手关掉它。
 
-TCP 调优只做三项，都在 `provision.network`，由 `provision/Configure-Network.ps1` 在首启执行：
+TCP 调优只做三个方向，都在 `provision.network`，由 `provision/Configure-Network.ps1` 在首启执行：
 
 | 项 | 机制 | 代价 |
 | --- | --- | --- |
 | `timestamps=disabled` | 每段省 12 字节头部 | 失去 RTTM 测量；本项目不依赖它 |
 | `heuristics=disabled` | 微软服务器调优文档里的接收窗口选项 | 极少数高丢包链路可能略差 |
 | 逐网卡 `TcpAckFrequency=1` / `TCPNoDelay=1` | 关 Nagle，RDP 输入与办公套件点击立即出包 | 包数变多、单包变小 |
+| 逐网卡 `NetbiosOptions=2` | 关 NetBIOS over TCP/IP，不再有名称广播与旧式解析 | 依赖 NetBIOS 的共享发现失效；SMB 走 445 端口不受影响 |
 
-Nagle 是**每接口**设置，而接口 GUID 只有在机器启动后才存在，所以它写在首启脚本里而不是镜像注册表里。
-脚本枚举 `Get-NetAdapter` 得到的适配器，逐个写 GUID 键，并在日志里回读实际值——
+Nagle 与 NetBIOS 都是**每接口**设置，而接口 GUID 只有在机器启动后才存在，所以它们写在首启脚本里
+而不是镜像注册表里。脚本枚举 `Get-NetAdapter` 得到的适配器，逐个写 GUID 键，并在日志里回读实际值——
 "设置了但没生效"因此是可发现的，而不是靠相信 exit code。
+
+两条键路径不是同一个：TCP 栈用 `Services\Tcpip\Parameters\Interfaces\<GUID>`，而 NetBT 用
+`Services\NetBT\Parameters\Interfaces\Tcpip_<GUID>`——`Tcpip_` 前缀漏掉就是写进一个没人读的键，
+写入照样返回成功。全局的那半个故事（`EnableLMHOSTS=0`）没有接口维度，所以留在 preset 的
+`registry` 段里构建期就生效。
 
 `autotuninglevel=disabled` 仍然拒绝：关掉窗口自动调节在高延迟链路上通常更慢，与"改善 RDP 手感"的目标相反。
 `tests/07-hardening` 断言 preset 里不存在这个键。
@@ -446,6 +453,7 @@ Nagle 是**每接口**设置，而接口 GUID 只有在机器启动后才存在�
 | `LongPathsEnabled=1` | 解除 260 字符路径限制，git/npm/pip 都受益 |
 | `HiberbootEnabled=0` | 关快速启动，"关机"就是关机；VM 状态可复现 |
 | `DODownloadMode=0` | 关传递优化 P2P，单机没有对等节点 |
+| `EnableLMHOSTS=0`（NetBT） | 关老式 LMHOSTS 文件解析；逐接口的 NetBIOS 开关在首启，见上 |
 | `PowerThrottlingOff=1` | 关后台 CPU 降频，避免拖慢构建 |
 | `AllowGameDVR=0` | 关游戏栏录制，避免 Win+G 误触 |
 | 休眠 / 遥测 / 消费级推荐 | 见上面 `registry` 段 |
@@ -476,6 +484,28 @@ Nagle 是**每接口**设置，而接口 GUID 只有在机器启动后才存在�
 Defender 的关闭属于上面「按定位明确开启」的那一类，不在这里——
 但它的代价和回滚方式在上面那张表里，不是悄悄消失的默认值。Windows Update 反过来：默认开着，
 因为补丁和首启的语言包都依赖它。
+
+### 隐私权限：按能力关总闸（`ConsentStore`）
+
+不是按应用授权，而是按**能力**：写 `CapabilityAccessManager\ConsentStore\<能力>\Value = Deny`，
+之后任何应用读摄像头、麦克风、位置、联系人、聊天记录、邮件、日程、拨号、无线电改开关，拿到的都是
+`Deny`。九个能力各两条规则：`hive: software`（机器默认）与 `hive: user`（`NTUSER.DAT` 新用户模板）。
+
+两层都要写的理由是 OOBE：用户层已有值时以用户层为准，而 OOBE 会给部分能力写出 `Allow`。`04` 本来
+就会把 `user` hive 的规则在首启再写一遍到活的 HKCU（主题那批就是靠这个纠正 Windows 首次登录的
+覆盖），所以这里直接复用了同一条机制，没有新增代码路径。
+
+规则默认关闭，由 `toggles.groups.privacy-deny` 的一条通配选择器 `registry:*\ConsentStore\*` 打开，
+`vm-dev` 与 `vm-dev-max` 都包含它。要单独放开某一项，用 `report/toggles.json` 里那条完整的
+`registry:` 选择器放进 `toggles.disable` 即可。
+
+代价是明确的：需要摄像头的视频会议、需要麦克风的语音输入在这台机器上不工作，除非把对应能力改回
+`Allow`。这与"关掉 Defender"是同一类取舍——按"图形化办公/软件测试镜像"这个定位做的决定，而不是
+默认值。
+
+**没有做的**：剪贴板历史、诊断数据查看器、通知监听（`userNotificationListener`）、账户信息
+（`userAccountInformation`）这几项没有一并拒绝。它们的机制同样成立，但拒绝后影响的是开始菜单、
+系统设置本身的提示行为，属于"看不到收益、只看到变化"的那一类。
 
 ## 用法
 
@@ -574,7 +604,7 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 | `04-fonts-and-access` | 字体字重选择、family 名、SSH/防火墙/sudo 配置、Edge 与 OneDrive 卸载顺序在 access 之前 |
 | `05-powertoys-and-memory` | PowerToys 开关分配与 DSC 载荷、分页文件公式在 4–64 GB 各档、RAMMap 的 machine scope 与阈值守卫 |
 | `06-dism-and-theme` | `image:` 段三个开关、三条 removePaths、空 REG_SZ 守卫、`prune < optimize < commit` 顺序 |
-| `07-hardening` | Defender/WU 的 14+6 条注册表项、防火墙未被误关、TCP 调优键与拒绝项、`Configure-Network` 的网络顺序、注册表回读解析与比对的真实行为 |
+| `07-hardening` | Defender/WU 的 14+6 条注册表项、防火墙未被误关、TCP 调优键与拒绝项、逐接口 NetBIOS 的键名前缀与回读、`ConsentStore` 九个能力在两条 hive 上都是 `Deny`、`Configure-Network` 的网络顺序、注册表回读解析与比对的真实行为 |
 | `08-toggles-and-languages` | 每条规则都是开关、组合与套餐的门控方向（含 `stock-like` 反向）、`risk:risky` 与 `drisk-*` 选中同一批规则、风险等级写错会被拒绝、`gain`/`cost` 直达开关报告、写错的开关会被拒绝、重名开关会被拒绝、语言段的 locale/能力模式、物理机 ISO 的不带应答文件与应答文件复位 |
 
 `WINCLOUD_TEST_CACHE` 指向存有 `maple-nf.zip` 的目录时，会把 preset 里钉住的哈希与实际发布的资产比对；
@@ -590,6 +620,11 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 
 ## 待补
 
-安全基线仍是空白：审计策略、凭据保护、AppLocker/WDAC、BitLocker、SMB 加固都不在 preset 里。
+安全基线大部分仍是空白：审计策略、凭据保护、AppLocker/WDAC、BitLocker、SMB 加固都不在 preset 里。
+已经落地的只有隐私那一层（`ConsentStore` 九个能力一律 `Deny`，见上）。
 扩展点是现成的：需要开机前生效的进 preset 的 `registry` 段，需要在线阶段生效的进 `provision` 段的
 `winget` / `offline` / `commands` / `network`。
+
+计划任务（scheduled task）的禁用还没有：任务定义在 `Windows\System32\Tasks\<路径>` 的 XML 里，
+同时 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache` 有一份带安全描述符的
+副本，只改一边会被任务计划服务重建。这条路径需要先在真实镜像上验证，没有验证过就不进流水线。
