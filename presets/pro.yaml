@@ -20,10 +20,9 @@ image:
   recompress: true
   # /Optimize-Image /Boot：减少首次启动时的在线配置时间。文档要求它是应用到设备前的最后一个操作。
   # 关闭：这个镜像上它一次都没成功过（7 次尝试全部 exit -805306310 = 0xD000003A，"closing a
-  # servicing component"），而它正是 /ResetBase 之后、提交镜像之前唯一动挂载镜像的一步；关掉它
-  # 的这几轮里，提交立刻报 "The request is not supported"（46276919026 / 46282582744 / 46290717436），
-  # 唯一提交成功的 46266937954 也是同样的失败后提交成功的，所以先把这个每次失败的可选项去掉，
-  # 让提交前的状态只剩 /ResetBase。开关留着，换镜像或换 DISM 版本时可以再打开。
+  # servicing component"），而且它正是 /ResetBase 之后、提交之前往挂载镜像里写文件的一步——提交
+  # 失败的真正原因是磁盘不够（dism.exe 报 exit 112 = ERROR_DISK_FULL，见 run 46299037655），这一
+  # 步只会让提交前的余量更少。开关留着，换镜像或换 DISM 版本时可以再打开。
   optimizeBoot: false
   # 删除壁纸/锁屏/4K 素材。纯色桌面不需要它们，Windows 在文件缺失时回退到背景色。
   removePaths:

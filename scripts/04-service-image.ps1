@@ -868,6 +868,14 @@ try {
     }
 
     Write-Step 'Committing image'
+    # The commit writes a second copy of install.wim before the old one is replaced, so the free
+    # space on the mount's volume is part of the postcondition. When it is short, dism.exe answers
+    # 112 (ERROR_DISK_FULL) while the cmdlet reports "The request is not supported" - run
+    # 46299037655 burned three builds on that difference, so the number is logged up front.
+    $commitDrive = (Split-Path -Qualifier $mountDir).TrimEnd(':')
+    $freeGb = $null
+    try { $freeGb = [math]::Round((Get-Volume -DriveLetter $commitDrive).SizeRemaining / 1GB, 1) } catch { }
+    if ($null -ne $freeGb) { Write-Detail "free space on ${commitDrive}: $freeGb GB before commit" }
     # "The request is not supported" arrives before DISM touches the WIM when the mount is already
     # gone, so record what DISM thinks is mounted. One line here separates a lost mount from a
     # refused commit the next time this fails.
@@ -897,7 +905,8 @@ try {
         if ($retry.ExitCode -eq 0) {
             Write-Note 'commit succeeded through dism.exe after the cmdlet refused'
         } else {
-            Write-Note "commit retry failed: exit $($retry.ExitCode)"
+            $hint = if ($retry.ExitCode -eq 112) { ' (112 = ERROR_DISK_FULL: the commit needs room for a second copy of install.wim)' } else { '' }
+            Write-Note "commit retry failed: exit $($retry.ExitCode)$hint"
             throw
         }
     }

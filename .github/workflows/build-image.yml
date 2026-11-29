@@ -113,6 +113,23 @@ jobs:
         shell: pwsh
         run: ./scripts/02-expand-media.ps1 -BuildRoot $env:BUILD_ROOT
 
+      # 提交镜像时 DISM 要在 install.wim 之外再写出完整的一份镜像，压着 6.2 GB 的源 ISO 就不够了：
+      # run 46299037655 的 dism.exe /Commit 直接返回 exit 112（ERROR_DISK_FULL），而 cmdlet 把同一个
+      # 拒绝报成 "The request is not supported"，白查了三轮。介质树铺开后源 ISO 没有第二个读者
+      # （只有 01 下载它、02 解压它），删掉就是给提交腾出 6.2 GB。
+      - name: Reclaim source ISO
+        shell: pwsh
+        run: |
+          $iso = Join-Path $env:BUILD_ROOT 'source\windows.iso'
+          if (Test-Path -LiteralPath $iso) {
+            $mb = [math]::Round((Get-Item -LiteralPath $iso).Length / 1MB)
+            Remove-Item -LiteralPath $iso -Force
+            Write-Host "removed $iso ($mb MB)"
+          } else {
+            Write-Host "source ISO already gone"
+          }
+          Write-Host ("C: {0} GB free" -f [math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1))
+
       - name: Select edition
         shell: pwsh
         run: ./scripts/03-select-edition.ps1 -BuildRoot $env:BUILD_ROOT -Edition $env:WCB_EDITION

@@ -14,11 +14,10 @@ foreach ($flag in @('resetBase', 'recompress')) {
     if ($image[$flag] -ne $true) { throw "image.$flag should be true" }
 }
 # /Optimize-Image /Boot has never succeeded on this image - seven attempts, all exit 0xD000003A -
-# and it is the only step between /ResetBase and the commit that touches the mount, which is where
-# three builds then failed with "The request is not supported". It stays off until that link is
-# disproved or the image changes.
+# and it writes into the mount right before the commit, where the disk then ran out
+# (dism.exe exit 112, run 46299037655). It stays off until either of those changes.
 if ($image['optimizeBoot'] -ne $false) {
-    throw 'image.optimizeBoot should be false: the step fails every time and precedes the refused commit'
+    throw 'image.optimizeBoot should be false: it fails every time and eats commit headroom'
 }
 $removePaths = @($image['removePaths'])
 Write-Host "removePaths: $($removePaths -join ', ')"
@@ -259,6 +258,12 @@ if ($service -notmatch "dism\.exe' -ArgumentList @\('/English', '/Unmount-Image'
 }
 if ($service -notmatch 'discard failed: \$\(\$_\.Exception\.Message\)') {
     throw 'a failed discard must not replace the commit error'
+}
+if ($service -notmatch 'free space on \$\{commitDrive\}') {
+    throw 'the commit step must log free space: dism.exe says 112 where the cmdlet says not-supported'
+}
+if ($service -notmatch '112 = ERROR_DISK_FULL') {
+    throw 'a 112 from the commit retry must be spelled out as a disk-space failure'
 }
 if ($service -match 'Remove-Item -LiteralPath \$target -Recurse -Force\r?\n') {
     throw 'pruning still deletes without an ownership reset'

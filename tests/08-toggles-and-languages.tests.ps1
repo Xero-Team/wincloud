@@ -356,6 +356,11 @@ foreach ($needle in @('-Physical', '02b-fetch-fod.ps1', 'FodSource', 'SkipLangua
 if ($workflow -notmatch '(?s)Publish release.*foreach \(\$iso in \$isos\)') {
     throw 'the release step still uploads a single ISO'
 }
-Write-Host 'workflow: fetches the FOD ISO, packs both ISOs, publishes both'
+# 提交镜像要在 install.wim 之外再写一份完整镜像，源 ISO 压着就会 ERROR_DISK_FULL（run
+# 46299037655 的 dism.exe 报 exit 112）。介质树铺开之后它是死重，workflow 必须在服务之前删掉。
+if ($workflow -notmatch '(?s)Expand media.*Reclaim source ISO.*source\\windows\.iso') {
+    throw 'the workflow does not delete the source ISO after expanding it, and the commit needs the room'
+}
+Write-Host 'workflow: fetches the FOD ISO, packs both ISOs, reclaims the source ISO, publishes both'
 
 Write-Host "`nALL TOGGLE AND LANGUAGE CHECKS PASSED"
