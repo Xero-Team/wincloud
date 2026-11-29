@@ -127,14 +127,14 @@ toggles:
 
 ### 语言包、输入法与手写识别
 
-语言体验包是**按需功能（Features on Demand）**：不在零售介质里，也不在本镜像的 Windows Update 里
-（preset 把 WU 关了）。微软单独发一张 "Languages and Optional Features" ISO，所以这一项需要仓库变量
-`FOD_ISO_URL`（可选 `FOD_ISO_SHA256`）指向它：
+语言体验包是**按需功能（Features on Demand）**：不在零售介质里，要靠“语言和可选功能”那张 ISO，
+或者靠 Windows Update 客户端在线拉。本仓库两条路都留着：
 
 ```yaml
 languages:
   default: en-US                                  # 显示语言仍是英文
   capabilities: ['Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*']
+  installOnline: true                             # 镜像里没有就让首启去 WU 装
   install:
     - locale: zh-CN
     - locale: ja-JP
@@ -143,19 +143,26 @@ languages:
       capabilities: ['Language.Basic*']           # 拉丁语系没有独立字体包
 ```
 
+**构建期（可选，镜像自包含）。** 配了仓库变量 `FOD_ISO_URL`（可选 `FOD_ISO_SHA256`）时，
 `02b-fetch-fod.ps1` 只解出 preset 里列到的 locale 的 cab（整张盘 5 GB，按语言筛完是几百 MB），
 `04-service-image.ps1` 再用 `DISM /Add-Capability /Source:<该目录> /LimitAccess` 装进镜像。
-`-LimitAccess` 是刻意的：没有它，缺文件时 DISM 会安静地去连 Windows Update，构建就不可复现了。
+`-LimitAccess` 是刻意的：没有它，缺文件时 DISM 会安静地改去连 Windows Update。
 
-**IME 和手写识别都在能力包里，不需要单独配。** 每个语言的能力按 locale 后缀（`~~~zh-CN~`）从镜像里
+**首启（默认路径，需要联网）。** 那张 ISO 不在公开下载页，所以更常见的情况是没有它。DISM 只在
+**在线镜像**上才会回退到 Windows Update（`/Image:` 挂载的离线镜像不会），因此在线补装只能发生在
+目标机上：`provision/Configure-Languages.ps1` 逐个 locale 找出还缺的能力，
+`Add-WindowsCapability -Online`（不带 `-Source`）让 Windows Update 客户端下载，装完回读状态。
+代价是首启要多花几十分钟、必须联网，而且**依赖 Windows Update 开着**——这正是
+`windows-update-on` 组合默认生效的原因。把 `languages.installOnline` 设为 `false` 就变成只校验。
+
+**IME 和手写识别都在能力包里，不需要单独配。** 每个语言的能力按 locale 后缀（`~~~zh-CN~`）从系统里
 发现，再按 `Language.Basic*` / `Language.Handwriting*` / `Language.Fonts*` 三条模式筛——微软拼音、
 日语 IME、韩语 IME 随 `Language.Basic` 一起进来，手写识别在 `Language.Handwriting` 里。字体能力名是
 按文字体系命名的（Hans/Hant/Jpan/Kore/Cyrl），写死一张表每个版本都会过期，所以这里用模式匹配。
 
-没有配 `FOD_ISO_URL` 时构建照常完成，报告里写明"语言包跳过"，`07-verify` 不会因为没装而失败，
-但 `report/service.json` 的 `languages` 会逐条列出 skipped 的原因。首启的
-`provision/Configure-Languages.ps1` 只做两件事：核对每个语言的包确实在系统里（缺失就记为失败），
-然后 `Set-WinUserLanguageList` 把 `default` 排在第一位、`Set-WinUILanguageOverride` 钉住显示语言。
+两条路都没有成功时不会假装成功：`04` 在构建期把每个能力记进 `report/service.json` 的 `languages`
+（`skipped` 带原因），首启那份记进 `C:\Windows\Logs\Provision.log` 并把语言步骤记为失败。
+最后 `Set-WinUserLanguageList` 把 `default` 排在第一位、`Set-WinUILanguageOverride` 钉住显示语言。
 
 ## 首启阶段（`provision/FirstBoot.ps1`）
 
@@ -379,16 +386,22 @@ takeown 后完整通过（无进程、无目录、无安装器）。
 的约定：镜像里没有 GUI 商店，装东西写进 `provision.winget` 或用 `winget install`。需要商店时把那一条
 `enabled` 改 `false` 重建。
 
-### 关掉 Defender、Windows Update、WinRE，以及 TCP 调优
+### 关掉 Defender 与 WinRE，以及 TCP 调优
 
-这四项在通用场景下是安全债或性能玄学，本项目**按"虚拟机里的图形化办公/软件测试镜像"这个定位**明确开启。
+这些项在通用场景下是安全债或性能玄学，本项目**按"虚拟机里的图形化办公/软件测试镜像"这个定位**明确开启。
 代价写在这里，回滚方式也写在这里——preset 里每一项改回去都是几行的事，但**已经装好的机器不会自动恢复**。
+
+**Windows Update 不在此列。** 目标机要自己收补丁，首启也要靠 Windows Update 客户端补装语言包
+（镜像里没有按需功能，见上），所以 `wuauserv`/`UsoSvc`/`WaaSMedicSvc` 与 AU 策略默认是**启用**的：
+`toggles.groups.windows-update-on` 把 `wu-noauto`、`wu-auoptions`、`wu-service-off`、`wu-uso-off`、
+`wu-waasmedic-off` 五条关掉。要回到"镜像自带全部补丁、机器不再联网更新"的模式，把
+`windows-update-on` 从 `toggles.profiles.vm-dev` 里删掉即可，那五条就会重新生效。
+`NoAutoRebootWithLoggedOnUsers` 反向保留：WU 开着的时候正需要它来避免有人登录时被强制重启。
 
 | 项 | 开启位置 | 得到的 | 失去的 | 回滚 |
 | --- | --- | --- | --- | --- |
 | WinRE 移除 | `provision.commands` 里的 `reagentc /disable`（首启执行） | 约 500 MB、更短的首次启动 | "重置此电脑"、自动修复、启动修复全部不可用 | 去掉那条 command 重建镜像。已装机器**无法**恢复，只能重装 |
 | Defender 关闭 | `registry` 段 8 条策略 + 6 个服务 `Start=4` | 实时扫描的 CPU/IO 开销归零，测试大型安装包快很多 | 没有实时防护、没有按访问扫描、没有云保护。**下载的测试样本可以直接执行** | 删掉那 14 条并重建；已装机器需要手工改回策略与服务并重启 |
-| Windows Update 关闭 | `registry` 段 3 条 AU 策略 + `wuauserv`/`UsoSvc`/`WaaSMedicSvc` `Start=4` | 不会在测试中途重启或抢带宽，环境在一段时间内固定不变 | 没有月度补丁、没有驱动更新，Store 与 Defender 定义也不再更新 | 同上：删条目并重建。想临时打补丁可手工 `Start=3` 启动服务再恢复 |
 
 服务层用 `Start=4`（禁用）而不是 `Start=3`（手动），是因为离线改在服务**第一次启动之前**就生效，
 此时 Defender 的防篡改保护还没有拦阻能力；在已运行的机器上做同样的事会被它改回去。
@@ -446,8 +459,9 @@ Nagle 是**每接口**设置，而接口 GUID 只有在机器启动后才存在�
 | 注册表清理 / 服务"优化"脚本 | 没有可验证的收益，属于不可审计的破坏面 |
 | `DisablePagingExecutive` / `LargeSystemCache` | 客户端桌面系统上无收益或有副作用 |
 
-Defender 与 Windows Update 的关闭属于上面「按定位明确开启」的那一类，不再列在这里——
-但它们的代价和回滚方式在上面那张表里，不是悄悄消失的默认值。
+Defender 的关闭属于上面「按定位明确开启」的那一类，不在这里——
+但它的代价和回滚方式在上面那张表里，不是悄悄消失的默认值。Windows Update 反过来：默认开着，
+因为补丁和首启的语言包都依赖它。
 
 ## 用法
 
@@ -521,11 +535,13 @@ C:\Windows\Setup\Provision\FirstBoot.ps1
   不带应答文件的那一份，Setup 自己问分区。
 - **首启脚本需要目标机能联网。** winget 安装、部分命令都要网络；离线安装包必须自带文件与哈希。
 - **移除 Edge 默认关闭。** Windows Update 有把它装回来的社区反馈（本仓库未验证），且会影响部分组件
-  的默认浏览器行为。需要就去 preset 里打开。
-- **没有 WinRE、没有补丁、没有实时防护。** 见上面「关掉 Defender、Windows Update、WinRE」那张表：
-  出问题就重建镜像，不要指望机器自己修好。物理机版本只是拿掉了应答文件，镜像内容与虚拟机版
-  完全相同——同样没有补丁和实时防护。
-- **语言包依赖一张额外的 ISO。** 没配 `FOD_ISO_URL` 时构建成功但语言包缺席，报告里会写明。
+  的默认浏览器行为。需要就去 preset 里打开。**WU 现在默认开着**，所以这个风险是实际存在的：
+  被装回来后要重新跑一次 `Remove-Edge.ps1`。
+- **没有 WinRE、没有实时防护。** 见上面「关掉 Defender 与 WinRE」那张表：出问题就重建镜像，
+  不要指望机器自己修好。物理机版本只是拿掉了应答文件，镜像内容与虚拟机版完全相同。
+- **语言包要联网。** 那张"语言和可选功能"ISO 不在公开下载页，所以默认由首启脚本从
+  Windows Update 装着：需要网络、WU 开着，并且首启会多花几十分钟。配了 `FOD_ISO_URL`
+  才会改成构建期注入，镜像才自包含。
 
 ## 校验
 

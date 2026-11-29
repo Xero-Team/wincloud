@@ -8,7 +8,7 @@
 # 每条规则可选 enabled（默认 true）与 reason（写进报告，说明为什么保留/关闭）。
 
 name: pro
-description: 虚拟机内图形化办公/软件测试用的零售版 Win11 基线：裁剪预装、关 Defender 与 Update、无 WinRE
+description: 虚拟机内图形化办公/软件测试用的零售版 Win11 基线：裁剪预装、关 Defender 与 WinRE，保留 Windows Update 以自己收补丁
 
 # DISM 层面的镜像优化。这些在挂载会话内执行，属于"改镜像本身"而不是系统设置。
 image:
@@ -65,9 +65,9 @@ toggles:
 
   profiles:
     # 当前产物：既有配置 + 直接从 DeekOS 清单里筛出来、有机制支撑的调优与服务禁用。
-    vm-dev: [deekos-safe, deekos-services]
+    vm-dev: [deekos-safe, deekos-services, windows-update-on]
     # 再加上代价明确的那批（关时间同步 / IPv6 过渡 / CD-ROM 文件系统…），只在明确需要时用。
-    vm-dev-max: [deekos-safe, deekos-services, deekos-risky]
+    vm-dev-max: [deekos-safe, deekos-services, deekos-risky, windows-update-on]
     # 反向组合：把删掉/关掉的东西全部打开，用于对比"原版长什么样"。
     stock-like: [keep-apps, keep-defender, keep-windows-update, keep-winre, keep-wallpapers, keep-onedrive-setup]
 
@@ -78,6 +78,16 @@ toggles:
       enable: ['id:dsvc-*']
     deekos-risky:
       enable: ['id:drisk-*']
+
+    # 默认保留 Windows Update：目标机自己收补丁，首启也要靠 WU 在线补装语言包（镜像里没有 FoD）。
+    # 只关"禁用更新"这五项，NoAutoRebootWithLoggedOnUsers（有人登录时不强制重启）不受影响。
+    windows-update-on:
+      disable:
+        - 'id:wu-noauto'
+        - 'id:wu-auoptions'
+        - 'id:wu-service-off'
+        - 'id:wu-uso-off'
+        - 'id:wu-waasmedic-off'
 
     keep-apps:
       disable: ['appx:*']
@@ -170,9 +180,10 @@ capabilities:
 # 语言包、输入法与手写识别。
 #
 # 构建期用 DISM /Add-WindowsCapability /Source:<FoD ISO 解出来的 cab 目录> 离线注入，
-# 不从 Windows Update 拉：preset 关掉了 WU，首启也不一定有网络。
-# FoD ISO（"语言和可选功能"盘）由 CIS 之外的变量 FOD_ISO_URL / FOD_ISO_SHA256 提供，
-# 见 scripts/02b-fetch-fod.ps1；没有它时构建会跳过语言包并把原因写进报告。
+# 从 Windows Update 拉：镜像里不含 FoD，构建期注入需要那张"语言和可选功能"ISO（FOD_ISO_URL），
+# 没有就由首启脚本在线补装——WU 在本 preset 里是开着的，见 windows-update-on。
+# 两条路都在：配了 FOD_ISO_URL 就在构建期装进镜像（镜像自包含、首启快），没配就首启装（要联网）。
+# 见 scripts/02b-fetch-fod.ps1 与 provision/Configure-Languages.ps1。
 languages:
   # 默认显示语言 = 镜像语言。首启把用户语言列表写成 default 在最前、其余按下面顺序排列，
   # 所以新装好的系统仍然是英文界面，其它语言只作为可切换项存在。
@@ -180,6 +191,9 @@ languages:
   # 每个 locale 默认装哪些能力。Language.Basic* 里带着该语言的 IME（微软拼音 / 日语 IME /
   # 韩语 IME），Language.Handwriting* 是手写识别，Language.Fonts* 是该文字的字体。
   capabilities: ['Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*']
+  # 首启发现某个语言的能力还缺着时，让 Windows Update 去装（Add-WindowsCapability -Online 不带
+  # source 才会走 WU）。关掉它等于"只校验不安装"：镜像里没有的能力会记为失败而不是去下载。
+  installOnline: true
   install:
     - locale: zh-CN
     - locale: ja-JP
@@ -542,36 +556,46 @@ registry:
     value: 4
   # Mpssvc（Windows 防火墙）保持开启，Defender 与防火墙是两件事
 
-  # --- Windows Update 关闭 ---
-  # 代价：没有月度补丁、没有驱动更新、Store 应用与 Defender 定义也不再更新。
-  # 跟进新版本靠重建镜像（本流水线就是干这个的）。
-  - hive: software
+  # --- Windows Update ---
+  # 默认保留（由 toggles 里的 windows-update-on 组合把这批关掉），因为目标机要自己收补丁、
+  # 首启也要靠 WU 在线补装语言包。想回到"镜像自带全部补丁、机器不再联网更新"的模式，
+  # 就把 windows-update-on 从 toggles.profiles.vm-dev 里删掉。
+  #
+  # NoAutoRebootWithLoggedOnUsers 不在这批里：它是"有人登录时不强制重启"，WU 开着的时候正需要它，
+  # 所以它一直是启用的。
+  - id: wu-noauto
+    hive: software
     key: 'Policies\Microsoft\Windows\WindowsUpdate\AU'
     name: NoAutoUpdate
     type: dword
     value: 1
-  - hive: software
+  - id: wu-auoptions
+    hive: software
     key: 'Policies\Microsoft\Windows\WindowsUpdate\AU'
     name: AUOptions
     type: dword
     value: 2
-  - hive: software
+  - id: wu-noreboot
+    hive: software
     key: 'Policies\Microsoft\Windows\WindowsUpdate\AU'
     name: NoAutoRebootWithLoggedOnUsers
     type: dword
     value: 1
-  - hive: system
+  - id: wu-service-off
+    hive: system
     key: 'ControlSet001\Services\wuauserv'
     name: Start
     type: dword
     value: 4
-  - hive: system
+  - id: wu-uso-off
+    hive: system
     key: 'ControlSet001\Services\UsoSvc'
     name: Start
     type: dword
     value: 4
   # WaaSMedic 会把被改的更新组件修回去，一并禁用
-  - hive: system
+  - id: wu-waasmedic-off
+    hive: system
     key: 'ControlSet001\Services\WaaSMedicSvc'
     name: Start
     type: dword

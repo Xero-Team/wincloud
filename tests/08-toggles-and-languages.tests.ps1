@@ -118,6 +118,29 @@ try { [void](New-ToggleResolution -Preset $duplicate) } catch { $caught = $true 
 if (-not $caught) { throw 'two rules sharing one switch were accepted' }
 Write-Host 'duplicate switches are rejected'
 
+# ---- Windows Update stays on -----------------------------------------------------------
+# The target machines are meant to take Microsoft updates, and the first-boot language step
+# downloads Features on Demand through the Windows Update client. So the active profile has to
+# leave the update services enabled; only the five "disable updates" rules are switched off.
+$updateOff = @('wu-noauto', 'wu-auoptions', 'wu-service-off', 'wu-uso-off', 'wu-waasmedic-off')
+foreach ($id in $updateOff) {
+    $rule = @($preset['registry'] | Where-Object { [string]$_['id'] -eq $id })[0]
+    if (-not $rule) { throw "the preset has no registry rule with id $id" }
+    if (Test-ToggleEnabled -Resolution $resolved -Section 'registry' -Item $rule) {
+        throw "$id is on under the active profile: Windows Update would be disabled"
+    }
+    if (-not (Test-ToggleEnabled -Resolution $bareResolved -Section 'registry' -Item $rule)) {
+        throw "$id defaults to off but nothing switches it on; wu-off would become unreachable"
+    }
+}
+# NoAutoRebootWithLoggedOnUsers is the opposite intent: with updates enabled it must stay applied,
+# otherwise a quality update reboots the machine out from under a logged-on user.
+$noReboot = @($preset['registry'] | Where-Object { [string]$_['id'] -eq 'wu-noreboot' })[0]
+if (-not (Test-ToggleEnabled -Resolution $resolved -Section 'registry' -Item $noReboot)) {
+    throw 'wu-noreboot is switched off, so updates may reboot a machine with a user signed in'
+}
+Write-Host 'windows update: services and AU policies stay enabled under vm-dev'
+
 # ---- languages -----------------------------------------------------------------------
 $languages = $preset['languages']
 if (-not $languages) { throw 'languages section missing' }
@@ -161,14 +184,23 @@ foreach ($needle in @('Mount-DiskImage', 'Get-ChildItem', 'fod.json')) {
 $languageScript = Join-Path $repo 'provision/Configure-Languages.ps1'
 if (-not (Test-Path -LiteralPath $languageScript)) { throw 'provision/Configure-Languages.ps1 is missing' }
 $languageText = Get-Content -LiteralPath $languageScript -Raw
-foreach ($needle in @('Set-WinUserLanguageList', 'Set-WinUILanguageOverride')) {
+foreach ($needle in @('Set-WinUserLanguageList', 'Set-WinUILanguageOverride', 'Add-WindowsCapability -Online', 'installOnline')) {
     if (-not $languageText.Contains($needle)) { throw "Configure-Languages.ps1 does not apply $needle" }
+}
+# Only the online form reaches Windows Update: DISM consults WU for an offline image only when the
+# image is online, so the first-boot step has to be the one that downloads. A -Source argument here
+# would mean the step expects the build to have baked the packs in and silently cannot install them.
+if ($languageText -match 'Add-WindowsCapability[^\r\n]*-Source') {
+    throw 'Configure-Languages.ps1 passes -Source to Add-WindowsCapability, which bypasses Windows Update'
+}
+if (-not $languages['installOnline']) {
+    throw 'languages.installOnline is not enabled; the image carries no packs, so nothing would install them'
 }
 $firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
 if (-not $firstBoot.Contains('Configure-Languages.ps1')) {
     throw 'FirstBoot does not call the language step'
 }
-Write-Host 'languages: installed at build time, pinned to en-US at first logon'
+Write-Host 'languages: fetched from Windows Update at first logon unless the build baked them in'
 
 # ---- physical-machine ISO ------------------------------------------------------------
 $pack = Join-Path $repo 'scripts/06-pack-iso.ps1'
