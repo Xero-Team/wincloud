@@ -45,10 +45,29 @@ foreach ($rule in @($deekosSafe) + @($deekosSvc)) {
     if (Test-ToggleEnabled -Resolution $bareResolved -Section 'registry' -Item $rule) {
         throw "rule $($rule['id']) is on without a profile; it must default to disabled"
     }
-    if (-not (Test-ToggleEnabled -Resolution $resolved -Section 'registry' -Item $rule)) {
-        throw "rule $($rule['id']) is still off under the active profile"
+}
+
+# TrkWks 是镜像里唯一拒绝写入的服务键：reg.exe add 到 HKLM\...\Services\TrkWks 返回
+# "ERROR: Access is denied."，同一批另外 101 条服务写入全部成功（CI run 46266937954 的
+# service.json），所以 deekos-services 组把它再关掉。规则仍在预设里，等有写入口时打开即可。
+$protectedKeys = @('dsvc-trkwks-off')
+foreach ($rule in $deekosSafe + $deekosSvc) {
+    $enabled = Test-ToggleEnabled -Resolution $resolved -Section 'registry' -Item $rule
+    if ($protectedKeys -contains [string]$rule['id']) {
+        if ($enabled) {
+            throw "$($rule['id']) is on although its key is write-protected; the write fails and takes the build with it"
+        }
+        continue
+    }
+    if (-not $enabled) { throw "rule $($rule['id']) is still off under the active profile" }
+}
+foreach ($id in $protectedKeys) {
+    if (-not (@($preset['registry']) | Where-Object { [string]$_['id'] -eq $id })) {
+        throw "$id is excluded from its group but no longer exists in the preset"
     }
 }
+$flipped = $deekosSafe.Count + $deekosSvc.Count - $protectedKeys.Count
+Write-Host "profiles: $($resolved.active -join ', ') flip $flipped rules on ($($protectedKeys -join ', ') stays off: protected key)"
 foreach ($rule in $deekosRisk) {
     if (Test-ToggleEnabled -Resolution $bareResolved -Section 'registry' -Item $rule) {
         throw "rule $($rule['id']) is on without a profile; it must default to disabled"

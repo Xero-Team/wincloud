@@ -76,6 +76,12 @@ toggles:
       enable: ['id:ds-*']
     deekos-services:
       enable: ['id:dsvc-*']
+      # TrkWks 除外。它在 2026.11 的镜像里是唯一写不进去的服务键：离线 reg.exe add 到
+      # HKLM\WCB_SYSTEM\ControlSet001\Services\TrkWks 返回 "ERROR: Access is denied."，同一批
+      # 另外 101 条服务写入全部成功（service.json，CI run 46266937954）。键的 DACL 不给管理员
+      # 写权限，要绕过得改令牌特权夺所有权，代价大于关掉一个分布式链接跟踪服务；规则保留，
+      # 等有了写入口再用 profile 显式打开。
+      disable: ['id:dsvc-trkwks-off']
     deekos-risky:
       enable: ['id:drisk-*']
 

@@ -214,8 +214,19 @@ if ($service -notmatch 'optimizeBoot = \$bootOptimize') {
 # Files under Windows\Web carry ACLs that deny delete to everyone but TrustedInstaller, and the
 # third CI run died there on Windows\Web\Wallpaper\Spotlight\img14.jpg. The delete therefore has
 # to take ownership first and report a surviving path instead of throwing mid-servicing.
-foreach ($needle in @('takeown.exe', 'icacls.exe', '*S-1-5-32-544:F', 'Remove-ImagePath')) {
+foreach ($needle in @('takeown.exe', 'icacls.exe', '/reset', '*S-1-5-32-544:F', 'Remove-ImagePath')) {
     if ($service -notmatch [regex]::Escape($needle)) { throw "04 does not handle ACL-protected files: missing $needle" }
+}
+# A deny ACE outranks every allow ACE, so granting alone leaves System32\OneDriveSetup.exe in
+# place (measured: "still present after ownership reset", CI run 46266937954). /reset has to run
+# before /grant, and the effective ACL has to be recorded when even that fails.
+$resetIndex = $service.IndexOf("'/reset'")
+$grantIndex = $service.IndexOf("'*S-1-5-32-544:F'")
+if ($resetIndex -lt 0 -or $grantIndex -lt 0 -or $resetIndex -gt $grantIndex) {
+    throw 'the ACL reset must run before the grant, otherwise a deny ACE survives'
+}
+if ($service -notmatch 'acl: \$line') {
+    throw 'a surviving path must record its ACL, not just the exception message'
 }
 if ($service -match 'Remove-Item -LiteralPath \$target -Recurse -Force\r?\n') {
     throw 'pruning still deletes without an ownership reset'

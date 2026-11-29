@@ -195,6 +195,11 @@ function Remove-ImagePath {
     }
 
     Invoke-Native -FilePath 'takeown.exe' -ArgumentList @('/f', $Path, '/r', '/d', 'Y') -AllowFailure | Out-Null
+    # /reset before /grant, because a deny ACE is evaluated before every allow ACE. Windows\Web only
+    # denies by omission, so granting was enough there; Windows\System32\OneDriveSetup.exe carries an
+    # explicit deny and stayed undeletable until the ACL was replaced by the parent's and granted
+    # again (CI run 46266937954 reported "still present after ownership reset" for that file).
+    Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($Path, '/reset', '/t', '/c', '/q') -AllowFailure | Out-Null
     # SID instead of the group name: 'Administrators' is localized on non-English images.
     Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($Path, '/grant', '*S-1-5-32-544:F', '/t', '/c', '/q') -AllowFailure | Out-Null
 
@@ -205,6 +210,10 @@ function Remove-ImagePath {
         return [pscustomobject]@{ removed = $true; bytes = $bytes; reset = $true }
     } catch {
         Write-Note "still cannot delete after ownership reset: $($_.Exception.Message)"
+        # The effective ACL is the only way to tell a deny ACE apart from a file another process
+        # holds open, and it costs one line to record while the failure is still reproducible.
+        $acl = Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($Path) -AllowFailure
+        foreach ($line in @($acl.Output)) { if ($line) { Write-Note "  acl: $line" } }
         return [pscustomobject]@{ removed = $false; bytes = 0; reset = $true }
     }
 }
