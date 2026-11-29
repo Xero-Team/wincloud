@@ -377,6 +377,31 @@ Edge 不是 DISM 能离线摘掉的组件——它由自己的 `setup.exe` 安�
 浏览器换成 Thorium（`Alex313031.Thorium`，Chromium 分支）。两者都在 `provision.winget` 里，
 顺序上运行时先装。
 
+### 预装 DeskBox（桌面整理）
+
+[Tianyu199509/DeskBox](https://github.com/Tianyu199509/DeskBox) 是 WinUI 3 的桌面整理工具，
+托盘常驻，把桌面文件收进格子。它走 winget（清单是 Inno，同时提供 user/machine 两种安装范围），
+preset 里钉的是 `scope: machine`：
+
+- **为什么是 machine**：user 范围装出来的程序只出现在跑首启的那个管理员账户里，其他账户连开始菜单
+  都没有。它的数据与安装范围无关，始终在各账户自己的 `%LOCALAPPDATA%\DeskBox\data` 下。
+- **安装参数不在 preset 里手写**：winget 对 machine 范围用的就是清单里的 `/ALLUSERS`
+  （`Tianyu199509.DeskBox` 的 installer 段同时有 `/CURRENTUSER` 与 `/ALLUSERS` 两条）。
+- **不额外预装运行时**：当前发布是 Native AOT 且自带运行时——安装器在 `DeskBoxBundledRuntime`
+  分支下直接跳过 .NET 10 与 Windows App Runtime 2.7 的外部下载。这一点读的是安装器源码与 CHANGELOG，
+  **没有在真机上验证过**；如果首启日志里出现 DeskBox 依赖下载或启动失败，把
+  `Microsoft.WindowsAppRuntime.2` 加进 winget 列表即可（它安装的框架包名正是 DeskBox 检测的
+  `Microsoft.WindowsAppRuntime.2`，版本 2.7.0）。
+
+**配置到哪一步为止**：只装，不预置 `settings.json`。它的配置是**按用户**的文件
+（`%LOCALAPPDATA%\DeskBox\data\settings.json`，自带 `SchemaVersion` 迁移），而且首次运行的
+引导（onboarding）决定桌面文件怎么托管——预置这份文件等于把 schema 钉死、还跳过了决定布局的那一步。
+它的默认值已经是"跟随系统"（主题、语言、强调色都是 `System`），自动启动默认开启并由程序在首次运行时
+自己注册按用户起步的计划任务，所以镜像不需要替它做任何事。这与 PowerToys 不同：PowerToys 有官方 DSC
+接口，DeskBox 没有命令行配置接口，手写它的 JSON 正是本仓库对 PowerToys 明确拒绝过的做法。
+
+单项关闭：`toggles.disable: ['winget:Tianyu199509.DeskBox']`。
+
 ### 卸载 OneDrive
 
 OneDrive 在零售版里**不是 appx**：`Get-AppxPackage *OneDrive*` 为空，真正的安装器是
@@ -599,7 +624,7 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 | --- | --- |
 | `00-syntax` | 解析所有 `.ps1`/`.psm1` 与 YAML；preset 段完整性；workflow 与 `FirstBoot` 引用的脚本是否真的存在 |
 | `01-preset-parsing` | preset 各段能否被构建脚本正确取出、Appx 规则匹配语义、注册表 hive 分组 |
-| `02-payload-staging` | 载荷条目结构、文件名推导、`offline` 必须为空（安装走 winget）、winget 覆盖 VC++/MSYS2/RAMMap 与 RAMMap 的 `scope: machine` |
+| `02-payload-staging` | 载荷条目结构、文件名推导、`offline` 必须为空（安装走 winget）、winget 覆盖 VC++/MSYS2/RAMMap/DeskBox 与这两项的 `scope: machine` |
 | `03-shell-config` | JSONC 剥离器（Terminal 的 settings.json 带注释）、git 键名带点的取值、winget 顺序（字符串与对象两种条目） |
 | `04-fonts-and-access` | 字体字重选择、family 名、SSH/防火墙/sudo 配置、Edge 与 OneDrive 卸载顺序在 access 之前 |
 | `05-powertoys-and-memory` | PowerToys 开关分配与 DSC 载荷、分页文件公式在 4–64 GB 各档、RAMMap 的 machine scope 与阈值守卫 |

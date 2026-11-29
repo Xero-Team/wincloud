@@ -1242,6 +1242,13 @@ provision:
     # C:\Program Files\Sysinternals\RAMMap64.exe，正是 memory.reclaim.target 指的那个路径。
     - id: Microsoft.Sysinternals.RAMMap
       scope: machine
+    # 桌面整理（WinUI 3，托盘常驻）。machine scope 是因为镜像服务这台机器上的所有账户：
+    # user scope 装出来的程序只出现在首启那个管理员账户里，其他账户连开始菜单都没有。
+    # 它的数据与安装范围无关，始终落在各账户自己的 %LOCALAPPDATA%\DeskBox\data 下。
+    # 安装参数不在 preset 里手写：清单（Inno）给 machine 范围带的就是 /ALLUSERS，
+    # 且当前发布是 Native AOT + 自带运行时，不需要另外预装 .NET 或 Windows App Runtime。
+    - id: Tianyu199509.DeskBox
+      scope: machine
 
   # 所有软件安装都走包管理器，所以这里没有离线安装包。段必须存在但为空：构建脚本按段存在与否
   # 决定要不要下载，读者也能一眼看出"没有绕过 winget 的安装"。

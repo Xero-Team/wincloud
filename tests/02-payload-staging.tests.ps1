@@ -48,6 +48,16 @@ if (-not $rammap) { throw 'RAMMap entry must be an object carrying its install s
 if ([string]$rammap['scope'] -ne 'machine') {
     throw "RAMMap needs scope: machine so SYSTEM can run it, got '$($rammap['scope'])'"
 }
+
+# DeskBox is a desktop app for every account on the machine, so it installs machine-wide: a user
+# scope install only appears in the account that ran first boot. Its data stays per user either way
+# (%LOCALAPPDATA%\DeskBox\data), so the scope is purely about who can see the program.
+$deskbox = $wingetEntries | Where-Object { $_ -isnot [string] -and [string]$_['id'] -eq 'Tianyu199509.DeskBox' } |
+    Select-Object -First 1
+if (-not $deskbox) { throw 'DeskBox entry must be an object carrying its install scope' }
+if ([string]$deskbox['scope'] -ne 'machine') {
+    throw "DeskBox needs scope: machine so every account sees it, got '$($deskbox['scope'])'"
+}
 Write-Host "winget installs: $($wingetIds -join ', ')"
 
 # The EdgeRemover script comes from a tagged (immutable) release, so it has to be pinned: a rolling
