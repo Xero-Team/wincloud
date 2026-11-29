@@ -878,20 +878,37 @@ try {
     } else {
         Write-Note "no mounted image reports $wimPath; the mount was lost before the commit"
     }
-    # The exception text is the only record of why a commit failed, and the finally block below
-    # replaces it with the discard error (run 46276919026 reported "The request is not supported"
-    # from the discard while the commit failure itself stayed invisible).
     try {
         Dismount-WindowsImage -Path $mountDir -Save | Out-Null
     } catch {
         Write-Note "commit failed: $($_.Exception.Message)"
-        throw
+        # dism.log names the operation that was refused; the exit code and this message never do.
+        # The tail goes into the report so it survives the runner.
+        $dismLog = Join-Path $env:SystemRoot 'Logs\DISM\dism.log'
+        if (Test-Path -LiteralPath $dismLog) {
+            $tail = @(Get-Content -LiteralPath $dismLog -Tail 400 -ErrorAction SilentlyContinue)
+            if ($tail.Count -gt 0) {
+                $tail | Set-Content -LiteralPath (Join-Path $reportDir 'dism-commit.log') -ErrorAction SilentlyContinue
+                foreach ($line in ($tail | Select-Object -Last 10)) { Write-Note "  dism: $line" }
+            }
+        }
+        # Second entry point, same operation: the cmdlet and dism.exe do not fail identically.
+        $retry = Invoke-Native -FilePath 'dism.exe' -ArgumentList @('/English', '/Unmount-Image', "/MountDir:$mountDir", '/Commit') -AllowFailure
+        if ($retry.ExitCode -eq 0) {
+            Write-Note 'commit succeeded through dism.exe after the cmdlet refused'
+        } else {
+            Write-Note "commit retry failed: exit $($retry.ExitCode)"
+            throw
+        }
     }
     $mounted = $false
 } finally {
     if ($mounted) {
         Write-Note 'servicing failed, discarding mounted image'
-        Dismount-WindowsImage -Path $mountDir -Discard -ErrorAction SilentlyContinue | Out-Null
+        # Wrapped: the discard of a refused mount fails the same way, and letting it throw replaces
+        # the commit error with its own (run 46276919026 reported only the discard's message).
+        try { Dismount-WindowsImage -Path $mountDir -Discard -ErrorAction Stop | Out-Null }
+        catch { Write-Note "discard failed: $($_.Exception.Message)" }
     }
     if (Test-Path -LiteralPath $mountDir) { Remove-Item -LiteralPath $mountDir -Recurse -Force -ErrorAction SilentlyContinue }
 }

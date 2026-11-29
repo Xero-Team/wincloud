@@ -18,8 +18,13 @@ image:
   # 服务过镜像后重新导出：官方文档说明"修改镜像会留下额外资源文件，导出会去掉不再引用的部分"。
   # 代价是几分钟和一次全量读写。
   recompress: true
-  # /Optimize-Image /Boot：减少首次启动时的在线配置时间。文档要求它是应用到设备前对镜像的最后一个操作。
-  optimizeBoot: true
+  # /Optimize-Image /Boot：减少首次启动时的在线配置时间。文档要求它是应用到设备前的最后一个操作。
+  # 关闭：这个镜像上它一次都没成功过（7 次尝试全部 exit -805306310 = 0xD000003A，"closing a
+  # servicing component"），而它正是 /ResetBase 之后、提交镜像之前唯一动挂载镜像的一步；关掉它
+  # 的这几轮里，提交立刻报 "The request is not supported"（46276919026 / 46282582744 / 46290717436），
+  # 唯一提交成功的 46266937954 也是同样的失败后提交成功的，所以先把这个每次失败的可选项去掉，
+  # 让提交前的状态只剩 /ResetBase。开关留着，换镜像或换 DISM 版本时可以再打开。
+  optimizeBoot: false
   # 删除壁纸/锁屏/4K 素材。纯色桌面不需要它们，Windows 在文件缺失时回退到背景色。
   removePaths:
     - 'Windows\Web\Wallpaper'

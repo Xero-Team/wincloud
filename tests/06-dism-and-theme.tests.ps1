@@ -10,8 +10,15 @@ $preset = Read-Preset -Path (Join-Path $repo 'presets/pro.yaml')
 # ---- image section ------------------------------------------------------------------
 $image = $preset['image']
 if (-not $image) { throw 'image section missing from preset' }
-foreach ($flag in @('resetBase', 'recompress', 'optimizeBoot')) {
+foreach ($flag in @('resetBase', 'recompress')) {
     if ($image[$flag] -ne $true) { throw "image.$flag should be true" }
+}
+# /Optimize-Image /Boot has never succeeded on this image - seven attempts, all exit 0xD000003A -
+# and it is the only step between /ResetBase and the commit that touches the mount, which is where
+# three builds then failed with "The request is not supported". It stays off until that link is
+# disproved or the image changes.
+if ($image['optimizeBoot'] -ne $false) {
+    throw 'image.optimizeBoot should be false: the step fails every time and precedes the refused commit'
 }
 $removePaths = @($image['removePaths'])
 Write-Host "removePaths: $($removePaths -join ', ')"
@@ -243,6 +250,15 @@ if ($service -notmatch 'commit failed: \$\(\$_\.Exception\.Message\)') {
 }
 if ($service -notmatch 'Get-WindowsImage -Mounted') {
     throw 'the commit step must log whether DISM still sees the mount'
+}
+if ($service -notmatch "dism-commit\.log") {
+    throw 'a failed commit must keep the dism.log tail next to the report'
+}
+if ($service -notmatch "dism\.exe' -ArgumentList @\('/English', '/Unmount-Image'") {
+    throw 'a failed commit must be retried through dism.exe'
+}
+if ($service -notmatch 'discard failed: \$\(\$_\.Exception\.Message\)') {
+    throw 'a failed discard must not replace the commit error'
 }
 if ($service -match 'Remove-Item -LiteralPath \$target -Recurse -Force\r?\n') {
     throw 'pruning still deletes without an ownership reset'
