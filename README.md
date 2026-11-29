@@ -22,7 +22,8 @@
 | 1 | `scripts/01-fetch-source.ps1` | 用 Fido 解析微软官方直链并下载，校验 ISO 9660 标识与哈希 |
 | 2 | `scripts/02-expand-media.ps1` | 7-Zip 展开介质（不用 `Mount-DiskImage`，见下） |
 | 3 | `scripts/03-select-edition.ps1` | 多版本 ESD 中取出目标版本，导出单版本 `install.wim` |
-| 4 | `scripts/04-service-image.ps1` | 一个挂载会话内完成 Appx/功能/组件/注册表/载荷注入 |
+| 3b | `scripts/02b-fetch-fod.ps1` | 从"语言和可选功能"ISO 里取 cab，供第 4 步离线注入语言包（可选输入，见下） |
+| 4 | `scripts/04-service-image.ps1` | 一个挂载会话内完成 Appx/功能/组件/语言包/注册表/载荷注入 |
 | 5 | `scripts/05-inject-unattend.ps1` | 渲染 `autounattend.xml` 到介质根目录 |
 | 6 | `scripts/06-pack-iso.ps1` | `oscdimg` 重建 BIOS+UEFI 双启动 ISO |
 | 7 | `scripts/07-verify.ps1` | 只读回挂镜像逐条断言移除生效，产出 `manifest.json` 与 `report.md` |
@@ -94,6 +95,68 @@ provision:                            # 目标机首启执行（CI 不开机）
 （`Users\Default\NTUSER.DAT`，**新用户配置模板**）。所有"新用户都该有"的设置必须写 `user`：
 写进 `default` 也能成功、回读也一致，但交互用户永远不加载那个 hive，装完毫无效果。
 
+### 每条规则一个开关，组合决定一套口味
+
+preset 里的每一条——appx、可选功能、按需功能、注册表值、构建期删除的路径、首启 winget 项、
+首启命令——都是独立开关，逻辑在 `scripts/lib/Toggles.psm1`。`toggles` 段把开关组合成套餐：
+
+```yaml
+toggles:
+  active: [vm-dev]                       # 本构建选哪些套餐
+  profiles:                              # 套餐 = 组合的组合
+    vm-dev: [deekos-safe, deekos-services]
+    vm-dev-max: [deekos-safe, deekos-services, deekos-risky]
+    stock-like: [keep-apps, keep-defender, keep-winre, keep-wallpapers]
+  groups:
+    deekos-services: { enable: ['id:dsvc-*'] }
+    keep-winre:      { disable: ['command:*reagentc*'] }
+  disable: ['appx:Microsoft.WindowsStore']   # 最后一道单项覆盖
+```
+
+开关名有四种写法，规则本身不用改：`id:xyz`（规则自带 `id`）、`appx:<DisplayName 或通配>`、
+`registry:<hive>/<key>\<值名>`、`path:` / `feature:` / `capability:` / `winget:` / `command:` / `offline:`。
+通配符可用，`deekos-safe` 这类组合就是靠 `id:ds-*` 一次打开一批。
+
+优先级从低到高：规则自己的 `enabled` → 各套餐里的组合（后写的覆盖先写的）→ `toggles.enable` →
+`toggles.disable`。所以"默认关、由套餐打开""默认开、由套餐关掉"两种写法都成立，
+`stock-like` 就是后者的例子：它把删包、关 Defender、去 WinRE、删壁纸的规则全部关掉，用来对比原版。
+
+**匹配不到的开关直接报错。** 写完 `deekos-bogus` 而匹配不到任何规则时构建失败，而不是静默地什么
+都不做——这正是本仓库拒绝的失败模式。每次构建还会写 `report/toggles.json`：一共多少开关、
+哪些开、哪些关、每个开关是被哪一行（规则本身 / 哪个组的哪条选通器）定的。
+
+### 语言包、输入法与手写识别
+
+语言体验包是**按需功能（Features on Demand）**：不在零售介质里，也不在本镜像的 Windows Update 里
+（preset 把 WU 关了）。微软单独发一张 "Languages and Optional Features" ISO，所以这一项需要仓库变量
+`FOD_ISO_URL`（可选 `FOD_ISO_SHA256`）指向它：
+
+```yaml
+languages:
+  default: en-US                                  # 显示语言仍是英文
+  capabilities: ['Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*']
+  install:
+    - locale: zh-CN
+    - locale: ja-JP
+    - locale: ko-KR
+    - locale: fr-FR
+      capabilities: ['Language.Basic*']           # 拉丁语系没有独立字体包
+```
+
+`02b-fetch-fod.ps1` 只解出 preset 里列到的 locale 的 cab（整张盘 5 GB，按语言筛完是几百 MB），
+`04-service-image.ps1` 再用 `DISM /Add-Capability /Source:<该目录> /LimitAccess` 装进镜像。
+`-LimitAccess` 是刻意的：没有它，缺文件时 DISM 会安静地去连 Windows Update，构建就不可复现了。
+
+**IME 和手写识别都在能力包里，不需要单独配。** 每个语言的能力按 locale 后缀（`~~~zh-CN~`）从镜像里
+发现，再按 `Language.Basic*` / `Language.Handwriting*` / `Language.Fonts*` 三条模式筛——微软拼音、
+日语 IME、韩语 IME 随 `Language.Basic` 一起进来，手写识别在 `Language.Handwriting` 里。字体能力名是
+按文字体系命名的（Hans/Hant/Jpan/Kore/Cyrl），写死一张表每个版本都会过期，所以这里用模式匹配。
+
+没有配 `FOD_ISO_URL` 时构建照常完成，报告里写明"语言包跳过"，`07-verify` 不会因为没装而失败，
+但 `report/service.json` 的 `languages` 会逐条列出 skipped 的原因。首启的
+`provision/Configure-Languages.ps1` 只做两件事：核对每个语言的包确实在系统里（缺失就记为失败），
+然后 `Set-WinUserLanguageList` 把 `default` 排在第一位、`Set-WinUILanguageOverride` 钉住显示语言。
+
 ## 首启阶段（`provision/FirstBoot.ps1`）
 
 CI 不开机，所以需要活系统的部分都在目标机首次登录时执行，日志写到 `C:\Windows\Logs\Provision.log`。
@@ -113,6 +176,12 @@ CI 不开机，所以需要活系统的部分都在目标机首次登录时执�
 
 仅存的非 winget 载荷是字体（`provision.fonts`）：Maple Mono NF 不在 winget 源里，它也不是"软件安装"而是
 随镜像分发的资产。
+
+**.NET 运行时只装还在支持期内的版本。** 按 Microsoft 的支持策略（2026-11-10 更新），当前受支持的是
+.NET 10（LTS，支持到 2028-11-14）和 .NET 11（STS），.NET 8 与 9 已于 2026-11-10 结束支持，因此不预装。
+每个版本装两个：`Microsoft.DotNet.DesktopRuntime.N` 给 WinForms/WPF 程序，
+`Microsoft.DotNet.AspNetCore.N` 给 Web 程序。两个安装器都自带基础的 `Microsoft.NETCore.App`，所以控制台
+程序不需要再单独装 `Microsoft.DotNet.Runtime.N`。`tests/03` 会拦住把 8/9 重新加回清单的改动。
 
 ### 系统默认 shell、提示符与 git（`provision/Configure-Shell.ps1`）
 
@@ -412,25 +481,51 @@ Actions → build-image → Run workflow
 
 ### 取回产物
 
-Release 里是 1900 MB 的 `7z` 分卷：
+Release 里是 1900 MB 的 `7z` 分卷，一次构建出两份 ISO（无人值守 + 物理机），各切一套：
 
 ```bash
 gh release download win11-25H2-2026.11.16.42 -p '*.7z.0*'
-7z x Windows-Pro-Latest-English-pro.iso.7z.001
+7z x Windows-Pro-Latest-English-pro.iso.7z.001                 # 虚拟机/无人值守
+7z x Windows-Pro-Latest-English-pro-physical.iso.7z.001        # 物理机
 sha256sum Windows-Pro-Latest-English-pro.iso   # 与 manifest.json 对照
 ```
+
+### 物理机版本
+
+同一份 `install.wim`，但**不带 `autounattend.xml`**：无人值守盘会自动清空磁盘 0 并建一个固定口令的
+账号，那在虚拟机上正是想要的，在真机上则是灾难。所以物理机版本里的 Setup 自己问分区和账号。
+
+分区不用猜：Setup 按它启动时用的固件给出对应的建议——UEFI 启动就是 GPT（EFI 系统分区 100 MB +
+MSR 16 MB + Windows 占其余），legacy/BIOS 启动就是 MBR（多一个 500 MB 系统保留分区）。建议至少
+64 GB，并且不要删自己没建的分区。这些提示同时写进介质根目录的 `install-notes.txt`。
+
+优化载荷已经在 `install.wim` 里了，所以装完只需要一条命令（管理员 PowerShell）：
+
+```powershell
+C:\Windows\Setup\Provision\FirstBoot.ps1
+```
+
+它跑的就是 CI 不做的首启阶段：winget 装齐软件、卸 Edge、拦 OneDrive、应用注册表与桌面设置，
+日志在 `C:\Windows\Logs\Provision.log`。装完系统后需要联网才有意义。
+
+打包顺序是有约束的：`06-pack-iso.ps1 -Physical` 会把应答文件临时移出介质树、打完再放回去，
+因为 `07-verify` 要按无人值守版的布局复查介质，而下一次打包也必须还能拿到它。`07-verify` 里
+两条断言盯着这件事（物理机 ISO 存在、应答文件已复位）。
 
 ## 已知限制
 
 - **CI 不做装后验证。** 流水线证明的是"镜像里确实没有这些包、载荷确实在镜像里"，不是"装完系统一切
   正常"。要闭环需要一台能跑虚拟化的自托管 runner。
 - **无人值守会清空目标机第一块硬盘。** `assets/autounattend.xml` 对 DiskID 0 设了
-  `WillWipeDisk`，并假设 UEFI + GPT 启动。装到别的引导方式是另一份应答文件。
+  `WillWipeDisk`，并假设 UEFI + GPT 启动。装到别的引导方式是另一份应答文件——物理机版本就是
+  不带应答文件的那一份，Setup 自己问分区。
 - **首启脚本需要目标机能联网。** winget 安装、部分命令都要网络；离线安装包必须自带文件与哈希。
 - **移除 Edge 默认关闭。** Windows Update 有把它装回来的社区反馈（本仓库未验证），且会影响部分组件
   的默认浏览器行为。需要就去 preset 里打开。
 - **没有 WinRE、没有补丁、没有实时防护。** 见上面「关掉 Defender、Windows Update、WinRE」那张表：
-  出问题就重建镜像，不要指望机器自己修好。把这份 ISO 装到非虚拟机的机器上是误用。
+  出问题就重建镜像，不要指望机器自己修好。物理机版本只是拿掉了应答文件，镜像内容与虚拟机版
+  完全相同——同样没有补丁和实时防护。
+- **语言包依赖一张额外的 ISO。** 没配 `FOD_ISO_URL` 时构建成功但语言包缺席，报告里会写明。
 
 ## 校验
 
@@ -450,6 +545,7 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 | `05-powertoys-and-memory` | PowerToys 开关分配与 DSC 载荷、分页文件公式在 4–64 GB 各档、RAMMap 的 machine scope 与阈值守卫 |
 | `06-dism-and-theme` | `image:` 段三个开关、三条 removePaths、空 REG_SZ 守卫、`prune < optimize < commit` 顺序 |
 | `07-hardening` | Defender/WU 的 14+6 条注册表项、防火墙未被误关、TCP 调优键与拒绝项、`Configure-Network` 的网络顺序、注册表回读解析与比对的真实行为 |
+| `08-toggles-and-languages` | 每条规则都是开关、组合与套餐的门控方向（含 `stock-like` 反向）、写错的开关会被拒绝、重名开关会被拒绝、语言段的 locale/能力模式、物理机 ISO 的不带应答文件与应答文件复位 |
 
 `WINCLOUD_TEST_CACHE` 指向存有 `maple-nf.zip` 的目录时，会把 preset 里钉住的哈希与实际发布的资产比对；
 不给就跳过那一条，不会误报失败。

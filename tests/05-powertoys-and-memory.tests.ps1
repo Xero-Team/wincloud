@@ -79,9 +79,20 @@ Write-Host "rammap entry: id=$($rammap['id']) scope=$($rammap['scope'])"
 if ([string]$rammap['scope'] -ne 'machine') {
     throw 'RAMMap must be installed with machine scope or SYSTEM cannot run it'
 }
-if ([string]$reclaim['target'] -ne 'C:\Program Files\Sysinternals\RAMMap64.exe') {
-    throw "reclaim target should match where machine-scope RAMMap lands, got '$($reclaim['target'])'"
+# The target is resolved at first boot, not pinned in the preset: winget extracts the portable
+# package under C:\Program Files\WinGet\Packages\Microsoft.Sysinternals.RAMMap_<source tag>\, and
+# the tag is generated per source (measured on build 2026.11.29: the hard-coded
+# C:\Program Files\Sysinternals\ path was never created and the reclaim task failed).
+if ((Test-Key -Object $reclaim -Key 'target') -and [string]$reclaim['target']) {
+    Write-Host "reclaim target pinned: $($reclaim['target'])"
 }
+$memoryScript = Get-Content -LiteralPath (Join-Path $repo 'provision/Configure-Memory.ps1') -Raw
+foreach ($needle in @('WinGet\Packages\Microsoft.Sysinternals.RAMMap_*', 'WinGet\Links\rammap.exe')) {
+    if (-not $memoryScript.Contains($needle)) {
+        throw "Configure-Memory.ps1 does not resolve RAMMap via $needle"
+    }
+}
+Write-Host 'rammap: resolved at first boot from the winget package directory'
 
 # ---- reclaim worker -----------------------------------------------------------------
 $worker = Get-Content -LiteralPath (Join-Path $repo 'provision/Reclaim-Memory.ps1') -Raw

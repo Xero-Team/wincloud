@@ -4,18 +4,20 @@
     Removes OneDrive from the installed system at first logon.
 .DESCRIPTION
     OneDrive in the retail image is not an Appx package: it is a Win32 program that
-    C:\Windows\System32\OneDriveSetup.exe installs per user on first sign-in. So there is no
+    C:\Windows\System32\OneDriveSetup.exe installs per user during OOBE. So there is no
     provisioned package for 04-service-image to drop, and Remove-AppxPackage has nothing to act on.
 
-    Three things are needed, in this order:
+    The primary removal happens earlier, at build time: image.removePaths deletes both
+    OneDriveSetup.exe binaries from the mounted image, so OOBE has nothing to install and a new
+    profile never gets a OneDrive directory. This script is the second line of defence for images
+    that already have it (in-place upgrade, a Store-delivered update, a hand-built image):
 
       1. Run the vendor's own uninstaller (OneDriveSetup.exe /uninstall) while it still exists.
          That is the only step that also cleans HKCR/HKLM registrations other components query.
       2. Delete what the uninstaller leaves behind: the per-profile program and settings directories,
-         and ProgramData caches.
-      3. Delete the setup binaries from System32 and SysWOW64. This is what stops the next sign-in,
-         a Store-delivered update, or an in-place upgrade from installing it again. They are owned by
-         TrustedInstaller, so ownership is taken before deletion.
+         and ProgramData caches. Files an OOBE broker still has mapped are queued for deletion at
+         next boot instead of being reported as a failure.
+      3. Delete the setup binaries from System32 and SysWOW64, if they are still there.
 
     The machine policy DisableFileSyncNGSC=1 is written at build time (preset registry section) and
     keeps the sync engine from starting even if some component restores the binaries.
@@ -59,6 +61,11 @@ function Remove-SystemFile {
 # The per-user OneDrive directory keeps an ACL for the installing user, so an administrator (let
 # alone SYSTEM, for other profiles) gets "access to the path 'adal.dll' is denied" even after the
 # process is gone. Take the tree over before deleting it.
+#
+# A file can still be locked: measured on build 2026.11.29 OOBE's UserOOBEBroker had
+# FileCoAuthLib64.dll mapped, so the delete failed with access denied. Locked files are scheduled
+# through PendingFileRenameOperations instead, which the session manager acts on before the next
+# boot - the tree is empty by the time anyone can look at it.
 function Remove-Tree {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -71,8 +78,32 @@ function Remove-Tree {
         return $true
     } catch {
         Write-OneDriveLog "could not remove ${Path}: $($_.Exception.Message)"
-        return $false
+        return (Register-PendingDelete -Root $Path)
     }
+}
+
+# PendingFileRenameOperations is a REG_MULTI_SZ read once by Session Manager at boot. A pair of
+# "\??\<path>" followed by an empty string means "delete this file"; the trailing empty entry ends
+# the list.
+function Register-PendingDelete {
+    param([Parameter(Mandatory)][string]$Root)
+
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+    $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return $false }
+
+    $entries = New-Object System.Collections.ArrayList
+    foreach ($existing in @((Get-ItemProperty -Path $key -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue).PendingFileRenameOperations)) {
+        if ($existing) { [void]$entries.Add([string]$existing) }
+    }
+    foreach ($file in $files) {
+        [void]$entries.Add('\??\' + $file.FullName)
+        [void]$entries.Add('')
+    }
+    New-ItemProperty -Path $key -Name 'PendingFileRenameOperations' -PropertyType MultiString `
+        -Value ([string[]]$entries.ToArray()) -Force | Out-Null
+    Write-OneDriveLog "scheduled for deletion at next boot: $($files.Count) file(s) under $Root"
+    return $true
 }
 
 Write-OneDriveLog '=== OneDrive removal start ==='
@@ -163,9 +194,18 @@ $remainingPrograms = @(
     Get-ChildItem -Path (Join-Path $env:SystemDrive 'Users') -Recurse -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -like '*\Microsoft\OneDrive\*' } | Select-Object -First 3
 )
-if ($remainingPrograms.Count -gt 0) {
+# Files that were locked and queued for deletion at next boot are still on disk; that is the
+# expected state, not a failure.
+$pendingDeletes = @(
+    (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' `
+            -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue).PendingFileRenameOperations |
+        Where-Object { $_ -like '*\Microsoft\OneDrive\*' }
+)
+if ($remainingPrograms.Count -gt 0 -and $pendingDeletes.Count -eq 0) {
     Write-OneDriveLog "OneDrive files still on disk: $($remainingPrograms[0].FullName)"
     [void]$failures.Add('binary')
+} elseif ($remainingPrograms.Count -gt 0) {
+    Write-OneDriveLog "leftovers queued for deletion at next boot: $($pendingDeletes.Count) file(s)"
 }
 
 $remainingSetup = @($setupCandidates | Where-Object { Test-Path -LiteralPath $_ })

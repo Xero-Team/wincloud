@@ -153,21 +153,41 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 
 $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 
-# ---- online registry ---------------------------------------------------------------
-foreach ($entry in @($config.registry)) {
-    if (-not $entry) { continue }
+# ---- per-user settings and desktop ---------------------------------------------------
+# provision.json carries only the preset's `user`-hive rules. 04-service-image already wrote them
+# into the new-user profile template, but the theme applied on the first logon overwrites several
+# of them, so they are re-applied to the account that exists - and the desktop is repainted, which
+# the script also handles. See provision/Configure-Desktop.ps1.
+$desktopScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Desktop.ps1'
+if ((Test-Path -LiteralPath $desktopScript) -and @($config.registry).Count -gt 0) {
+    Write-ProvisionLog '--- desktop configuration ---'
     try {
-        $path = [string]$entry.key
-        $type = if ($entry.type) { [string]$entry.type } else { 'dword' }
-        if ($entry.name) {
-            New-ItemProperty -Path $path -Name ([string]$entry.name) -Value $entry.value -PropertyType $type -Force | Out-Null
-        } else {
-            Set-ItemProperty -Path $path -Name '(default)' -Value $entry.value -Force | Out-Null
+        & $desktopScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'desktop configuration reported failures, see log above'
+            [void]$failures.Add('desktop')
         }
-        Write-ProvisionLog "registry set: $path\$($entry.name)"
     } catch {
-        Write-ProvisionLog "registry failed: $($entry.name) - $($_.Exception.Message)"
-        [void]$failures.Add("registry:$($entry.name)")
+        Write-ProvisionLog "desktop configuration threw: $($_.Exception.Message)"
+        [void]$failures.Add('desktop')
+    }
+}
+
+# ---- languages ----------------------------------------------------------------------
+# The packs are installed into the image at build time; this step proves they are there and puts
+# them on the user's language list with the preset's default first. See Configure-Languages.ps1.
+$languageScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Languages.ps1'
+if ((Test-Path -LiteralPath $languageScript) -and $config.languages) {
+    Write-ProvisionLog '--- language configuration ---'
+    try {
+        & $languageScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'language configuration reported failures, see log above'
+            [void]$failures.Add('languages')
+        }
+    } catch {
+        Write-ProvisionLog "language configuration threw: $($_.Exception.Message)"
+        [void]$failures.Add('languages')
     }
 }
 

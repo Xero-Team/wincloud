@@ -64,6 +64,14 @@ if ([string]$edge['url'] -notmatch '/releases/download/v\d') {
 }
 Write-Host "edge: $($edge['file']) pinned to $($edge['sha256'])"
 
+# The record 04 writes into provision.json must keep `remove`, because first boot gates the step on
+# it. Build 2026.11.29 shipped with Edge still installed for exactly this reason: the record looked
+# configured but had no `remove`, so FirstBoot skipped the removal without logging anything.
+$serviceScript = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
+if ($serviceScript -notmatch 'remove\s*=\s*\$true') {
+    throw '04 does not carry remove=true into the edge record written to provision.json'
+}
+
 # File name derivation must survive a URL without an explicit 'file'.
 foreach ($sample in @(
         @{ url = 'https://download.visualstudio.microsoft.com/download/pr/x/VC_redist.x64.exe'; expected = 'VC_redist.x64.exe' },

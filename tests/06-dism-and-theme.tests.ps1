@@ -87,6 +87,28 @@ if (-not $spotlight -or [string]$spotlight['value'] -ne '1') {
     throw 'DisableSpotlightCollectionOnDesktop should be 1: Spotlight would overwrite the wallpaper'
 }
 
+# ---- second pass at first logon -------------------------------------------------------
+# The template hive is only the starting point: the theme Windows applies on the first logon
+# rewrites AppsUseLightTheme/SystemUsesLightTheme to 1 and WallPaper to the shipped img0.jpg
+# (measured on build 2026.11.29). provision.json therefore has to carry the user-hive rules into
+# first boot, and first boot has to apply them to HKCU plus repaint the desktop - writing values
+# alone leaves the running shell showing the old theme.
+if (-not ($service.Contains("registry = @(Get-Section `$preset 'registry'") -and $service.Contains("-eq 'user'"))) {
+    throw '04 does not pass the user-hive registry rules to provision.json'
+}
+$firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
+if (-not $firstBoot.Contains('Configure-Desktop.ps1')) {
+    throw 'FirstBoot does not call the desktop step that re-applies the user-hive rules'
+}
+$desktopScript = Get-Content -LiteralPath (Join-Path $repo 'provision/Configure-Desktop.ps1') -Raw
+if ($desktopScript -notmatch '''HKCU:\\'' \+ \$key') {
+    throw 'Configure-Desktop.ps1 does not rewrite the rule key into an HKCU path'
+}
+foreach ($needle in @('SystemParametersInfo', 'ImmersiveColorSet', 'WallPaper')) {
+    if (-not $desktopScript.Contains($needle)) { throw "Configure-Desktop.ps1 does not repaint the desktop: missing $needle" }
+}
+Write-Host 'theme: user-hive rules re-applied at first logon and pushed to the running shell'
+
 # ---- OneDrive -------------------------------------------------------------------------
 # OneDrive is not an appx in the retail image, so an appx rule for it silently no-matches while the
 # program stays installed. The removal is a first-boot step driven by the preset's onedrive section,
@@ -101,6 +123,13 @@ $oneDriveAppx = @(@($preset['appx']) | Where-Object {
 if ($oneDriveAppx.Count -gt 0) {
     throw 'appx section still lists OneDrive, which never matches: removal happens at first boot'
 }
+# The installers are pruned from the image itself. Uninstalling after OOBE has already run them
+# leaves a profile directory that its broker keeps open (measured: FileCoAuthLib64.dll held by
+# UserOOBEBroker, delete denied). With no setup binary in the image there is nothing to run.
+foreach ($binary in @('Windows\System32\OneDriveSetup.exe', 'Windows\SysWOW64\OneDriveSetup.exe')) {
+    if ($removePaths -notcontains $binary) { throw "removePaths missing $binary" }
+}
+Write-Host 'onedrive: installers pruned from the image, removal script as second line of defence'
 Write-Host 'onedrive: policy pinned, removal at first boot'
 
 # The shipped bytes have to be a real PNG, otherwise the desktop silently stays on the fallback.

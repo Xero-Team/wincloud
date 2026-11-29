@@ -117,14 +117,40 @@ jobs:
         shell: pwsh
         run: ./scripts/03-select-edition.ps1 -BuildRoot $env:BUILD_ROOT -Edition $env:WCB_EDITION
 
+      # 语言包/输入法/手写识别是 Features on Demand，不在零售介质里、也不在 WU 上（本 preset 关掉了
+      # WU）。微软单独发一张 "Languages and Optional Features" ISO，仓库变量 FOD_ISO_URL 指向它。
+      # 没配就跳过语言包并在报告里写明原因，不让月度构建因为这个可选输入失败。
+      - name: Fetch language packs
+        if: ${{ vars.FOD_ISO_URL != '' }}
+        shell: pwsh
+        env:
+          FOD_ISO_URL: ${{ vars.FOD_ISO_URL }}
+          FOD_ISO_SHA256: ${{ vars.FOD_ISO_SHA256 }}
+        run: |
+          $params = @{
+            BuildRoot  = $env:BUILD_ROOT
+            PresetPath = (Join-Path $env:GITHUB_WORKSPACE "presets\$env:WCB_PRESET.yaml")
+            FodIsoUrl  = $env:FOD_ISO_URL
+          }
+          if ($env:FOD_ISO_SHA256) { $params.FodIsoSha256 = $env:FOD_ISO_SHA256 }
+          ./scripts/02b-fetch-fod.ps1 @params
+
       - name: Service image
         shell: pwsh
+        env:
+          FOD_ISO_URL: ${{ vars.FOD_ISO_URL }}
         run: |
           $params = @{
             BuildRoot = $env:BUILD_ROOT
             PresetPath = (Join-Path $env:GITHUB_WORKSPACE "presets\$env:WCB_PRESET.yaml")
           }
           if ('${{ inputs.componentCleanup }}' -eq 'true') { $params.ComponentCleanup = $true }
+          if ($env:FOD_ISO_URL) {
+            $params.FodSource = (Join-Path $env:BUILD_ROOT 'fod')
+          } else {
+            $params.SkipLanguages = $true
+            Write-Host "::warning::FOD_ISO_URL is not set; language packs are skipped and the report says so"
+          }
           ./scripts/04-service-image.ps1 @params
 
       - name: Inject answer file
@@ -151,9 +177,37 @@ jobs:
           $name = "Windows-$($env:WCB_EDITION)-$($env:WCB_RELEASE)-$($env:WCB_LANGUAGE)-$($env:WCB_PRESET).iso"
           ./scripts/06-pack-iso.ps1 -BuildRoot $env:BUILD_ROOT -OutputName $name
 
+      # 物理机版本：同一份 install.wim，不带 autounattend.xml，所以 Setup 自己问分区和账号。
+      # 无人值守盘会自动清空磁盘 0 并建固定口令的账号，在真机上既危险又不合适。
+      - name: Pack physical-machine ISO
+        shell: pwsh
+        run: |
+          $name = "Windows-$($env:WCB_EDITION)-$($env:WCB_RELEASE)-$($env:WCB_LANGUAGE)-$($env:WCB_PRESET)-physical.iso"
+          ./scripts/06-pack-iso.ps1 -BuildRoot $env:BUILD_ROOT -OutputName $name -Physical
+
       - name: Verify
         shell: pwsh
         run: ./scripts/07-verify.ps1 -BuildRoot $env:BUILD_ROOT
+
+      # 一次构建要留两份 8 GB 的 ISO，再切成两套 7z 卷。上面两步已经把 media 树用完了：
+      # 验证通过后 install.wim 不再需要，先腾出空间再切卷，否则 runner 的 30 GB 放不下。
+      - name: Reclaim build inputs
+        if: success()
+        shell: pwsh
+        run: |
+          foreach ($path in @(
+            (Join-Path $env:BUILD_ROOT 'media'),
+            (Join-Path $env:BUILD_ROOT 'cache'),
+            (Join-Path $env:BUILD_ROOT 'source')
+          )) {
+            if (Test-Path -LiteralPath $path) {
+              $mb = [math]::Round((Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum / 1MB)
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+              Write-Host "removed $path ($mb MB)"
+            }
+          }
+          Write-Host "C: $([math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1)) GB free"
 
       - name: Upload build report
         if: always()
@@ -166,20 +220,26 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-      # Release 单文件上限 2 GB，镜像远大于此，切成 1900 MB 卷。
+      # Release 单文件上限 2 GB，镜像远大于此，切成 1900 MB 卷。两个 ISO（无人值守 + 物理机）
+      # 各切一套，卷名前缀就是 ISO 名，下载时不用猜哪套是哪套。
       - name: Publish release
         if: success()
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $iso = Get-ChildItem (Join-Path $env:BUILD_ROOT 'out') -Filter *.iso | Select-Object -First 1
-          if (-not $iso) { throw 'no ISO produced' }
+          $isos = @(Get-ChildItem (Join-Path $env:BUILD_ROOT 'out') -Filter *.iso)
+          if ($isos.Count -eq 0) { throw 'no ISO produced' }
+          Write-Host "ISOs: $(($isos | ForEach-Object Name) -join ', ')"
 
           $partsDir = Join-Path $env:BUILD_ROOT 'parts'
           New-Item -ItemType Directory -Path $partsDir -Force | Out-Null
-          & 'C:\Program Files\7-Zip\7z.exe' a -mx1 "-v1900m" (Join-Path $partsDir "$($iso.BaseName).iso.7z") $iso.FullName
-          if ($LASTEXITCODE -ne 0) { throw 'volume split failed' }
+          foreach ($iso in $isos) {
+            & 'C:\Program Files\7-Zip\7z.exe' a -mx1 "-v1900m" (Join-Path $partsDir "$($iso.BaseName).iso.7z") $iso.FullName
+            if ($LASTEXITCODE -ne 0) { throw "volume split failed: $($iso.Name)" }
+            # 卷已经落盘，原 ISO 立刻删掉：同时留两份 ISO 和两套卷超出 runner 的可用空间。
+            Remove-Item -LiteralPath $iso.FullName -Force
+          }
 
           $tag = "win11-$($env:WCB_RELEASE)-$((Get-Date).ToString('yyyy.MM.dd')).$($env:GITHUB_RUN_NUMBER)"
           $assets = @(Get-ChildItem $partsDir -File | ForEach-Object { $_.FullName })

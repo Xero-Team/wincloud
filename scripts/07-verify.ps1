@@ -97,6 +97,8 @@ try {
     Add-Check -Name 'Reclaim-Memory.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Reclaim-Memory.ps1'))
     Add-Check -Name 'Remove-Edge.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Remove-Edge.ps1'))
     Add-Check -Name 'Remove-OneDrive.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Remove-OneDrive.ps1'))
+    Add-Check -Name 'Configure-Desktop.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Desktop.ps1'))
+    Add-Check -Name 'Configure-Languages.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Languages.ps1'))
     Add-Check -Name 'provision.json embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'provision.json'))
 
     # The desktop asset is referenced by the WallPaper registry value, so a build that wrote the
@@ -211,6 +213,22 @@ try {
     }
 
     $imageInfo = Get-WindowsImage -ImagePath $wimPath -Index 1
+
+    # Language packs are installed offline from the FoD ISO, so a missing cab or a booted servicing
+    # stack is recorded rather than thrown: the report names the capability, and the check below
+    # turns any recorded failure into a build failure.
+    # The property is probed first: service.json from a preset without a languages section has no
+    # such field, and strict mode makes reading it a terminating error.
+    $languageRecords = if (@($service.PSObject.Properties.Name) -contains 'languages') { @($service.languages) } else { @() }
+    $languageInstalled = @($languageRecords | Where-Object { $_.status -eq 'installed' })
+    $languageFailed = @($languageRecords | Where-Object { $_.status -eq 'failed' })
+    foreach ($entry in $languageInstalled) {
+        $capability = Get-WindowsCapability -Path $verifyDir -Name $entry.rule -ErrorAction SilentlyContinue
+        $stateNow = if ($capability) { [string]$capability.State } else { 'absent' }
+        Add-Check -Name "language installed: $($entry.rule)" -Passed ($stateNow -eq 'Installed') -Detail "state=$stateNow"
+    }
+    Add-Check -Name 'no language pack failed to install' -Passed ($languageFailed.Count -eq 0) `
+        -Detail (($languageFailed | ForEach-Object { "$($_.rule): $($_.detail)" }) -join '; ')
 } finally {
     if ($mounted) {
         Dismount-WindowsImage -Path $verifyDir -Discard | Out-Null
@@ -223,6 +241,19 @@ $finalWimBytes = (Get-Item -LiteralPath $wimPath).Length
 $baselineBytes = [int64]$baseline.wim.sizeBytes
 $deltaMb = [math]::Round(($baselineBytes - $finalWimBytes) / 1MB, 1)
 Add-Check -Name 'output ISO exists' -Passed (Test-Path -LiteralPath (Join-Path $BuildRoot "out\$($pack.iso.file)"))
+
+# The physical-machine image is the same media without the answer file. Two things can go wrong
+# silently there: the file is missing from the release, or the answer file was not put back into
+# the media tree and the unattended build would ship without it next time.
+$hasPhysical = @($pack.PSObject.Properties.Name) -contains 'physical'
+if ($hasPhysical) {
+    Add-Check -Name 'physical ISO exists' -Passed (Test-Path -LiteralPath (Join-Path $BuildRoot "out\$($pack.physical.file)")) -Detail $pack.physical.file
+    Add-Check -Name 'physical ISO packs no answer file' -Passed ($pack.physical.hasAnswerFile -eq $false)
+    Add-Check -Name 'answer file restored in the media tree' -Passed (Test-Path -LiteralPath (Join-Path $mediaDir 'autounattend.xml'))
+    Add-Check -Name 'install notes removed from the unattended media' -Passed (-not (Test-Path -LiteralPath (Join-Path $mediaDir 'install-notes.txt')))
+} else {
+    Add-Check -Name 'physical ISO built' -Passed $false -Detail 'pack.json has no physical entry; the workflow step is missing'
+}
 
 if ($failures.Count -gt 0) {
     Write-Note "$($failures.Count) verification check(s) failed"
@@ -272,6 +303,16 @@ Write-JsonFile -Path (Join-Path $BuildRoot 'out\manifest.json') -InputObject ([p
     }
     unattend    = $unattend
     tools       = [pscustomobject]@{ oscdimg = $pack.oscdimg }
+    # The physical-machine media is the same image without the answer file. It is recorded here so
+    # the published hash covers both discs, not just the one the unattended path produces.
+    physicalIso = if ($hasPhysical) {
+        [pscustomobject]@{
+            file        = $pack.physical.file
+            sha256      = $pack.physical.sha256
+            sizeBytes   = $pack.physical.sizeBytes
+            volumeLabel = $pack.physical.label
+        }
+    } else { $null }
     results     = [pscustomobject]@{
         appx         = $service.appx
         features     = $service.features
@@ -309,11 +350,16 @@ $report = New-Object System.Collections.ArrayList
 [void]$report.Add('| --- | --- |')
 [void]$report.Add("| ISO sha256 | ``$($pack.iso.sha256)`` |")
 [void]$report.Add("| ISO size | $([math]::Round($pack.iso.sizeBytes / 1GB, 2)) GiB |")
+if ($hasPhysical) {
+    [void]$report.Add("| physical ISO | ``$($pack.physical.file)`` |")
+    [void]$report.Add("| physical ISO sha256 | ``$($pack.physical.sha256)`` |")
+}
 [void]$report.Add("| install.wim before | $([math]::Round($baselineBytes / 1MB, 1)) MB |")
 [void]$report.Add("| install.wim after | $([math]::Round($finalWimBytes / 1MB, 1)) MB ($deltaMb MB removed) |")
 [void]$report.Add("| pruned from media | $(@($service.pruned | Where-Object { $_.status -eq 'removed' }).Count) path(s) |")
 [void]$report.Add("| appx removed | $($appxRemoved.Count) |")
 [void]$report.Add("| capabilities removed | $($capRemoved.Count) |")
+[void]$report.Add("| language packs installed | $(@($languageRecords | Where-Object { $_.status -eq 'installed' }).Count) |")
 [void]$report.Add("| registry values set | $($regSet.Count) |")
 [void]$report.Add("| boot optimization | $($service.optimizeBoot) |")
 if ($regUnverified.Count -gt 0) {

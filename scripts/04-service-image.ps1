@@ -22,18 +22,27 @@ param(
     [string]$BuildRoot = 'C:\winbuild',
     [string]$PresetPath,
     [string]$RepoRoot,
+    # Directory holding the .cab files extracted from the "Languages and Optional Features" ISO.
+    # Empty means no language packs are installed, which is only acceptable when the preset asks
+    # for none (see the languages section and 02b-fetch-fod.ps1).
+    [string]$FodSource = '',
+    [switch]$SkipLanguages,
     [switch]$ComponentCleanup
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'lib\Common.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'lib\Toggles.psm1') -Force
 Import-Module Dism -ErrorAction Stop
 
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 if (-not $PresetPath) { $PresetPath = Join-Path $RepoRoot 'presets\pro.yaml' }
 
 $preset = Read-Preset -Path $PresetPath
+# Resolved once: the result is consulted for every rule below, and building it also validates the
+# preset's switch names, so a typo fails here instead of silently doing nothing.
+$toggles = New-ToggleResolution -Preset $preset
 $imageConfig = if (Test-Key -Object $preset -Key 'image') { $preset['image'] } else { $null }
 $wimPath = Join-Path $BuildRoot 'media\sources\install.wim'
 $mountDir = Join-Path $BuildRoot 'mount'
@@ -49,6 +58,7 @@ New-Directory -Path $mountDir
 $appxResults = New-Object System.Collections.ArrayList
 $featureResults = New-Object System.Collections.ArrayList
 $capabilityResults = New-Object System.Collections.ArrayList
+$languageResults = New-Object System.Collections.ArrayList
 $registryResults = New-Object System.Collections.ArrayList
 $payloadResults = New-Object System.Collections.ArrayList
 $pruneResults = New-Object System.Collections.ArrayList
@@ -222,6 +232,9 @@ New-Directory -Path $stagingDir
 Copy-Item -Path (Join-Path $RepoRoot 'provision\*.ps1') -Destination $stagingDir -Force
 
 $provision = if (Test-Key -Object $preset -Key 'provision') { $preset['provision'] } else { $null }
+# Read here, not inside the mount session: provision.json is assembled before the image is mounted
+# and carries the language list for the first-boot step.
+$languageConfig = if (Test-Key -Object $preset -Key 'languages') { $preset['languages'] } else { $null }
 $payloadFiles = New-Object System.Collections.ArrayList
 $offlineEntries = New-Object System.Collections.ArrayList
 $wallpaperRecord = $null
@@ -258,6 +271,11 @@ foreach ($rule in $offlineRules) {
         throw "offline entry without a name: $($rule | ConvertTo-Json -Compress)"
     }
     $name = [string]$rule['name']
+    if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'offline' -Item $rule)) {
+        Add-Result $payloadResults $name 'skipped' "switched off by $(Get-ToggleDecision -Resolution $toggles -Section 'offline' -Item $rule)"
+        Write-Detail "skipped (switch off): $name"
+        continue
+    }
     $pinnedSha = if (Test-Key -Object $rule -Key 'sha256') { [string]$rule['sha256'] } else { '' }
     $stagedDir = Join-Path $stagingDir 'payload'
 
@@ -348,7 +366,16 @@ if ($edgeConfig -and (Test-Key -Object $edgeConfig -Key 'remove') -and [bool]$ed
     $edgeStaged = Join-Path (Join-Path $stagingDir 'payload') $edgeFile
     $edgeDownload = Get-VerifiedDownload -Url $edgeUrl -Path $edgeStaged -Sha256 $edgePinned
     $edgePath = "C:\Windows\Setup\Provision\payload\$edgeFile"
-    $edgeRecord = [pscustomobject]@{ script = $edgePath; file = $edgeFile; sha256 = $edgeDownload.sha256; origin = [pscustomobject]@{ kind = 'download'; url = $edgeUrl; pinned = $edgeDownload.pinned } }
+    # `remove` is carried into provision.json because first boot gates on it. Leaving it out here
+    # made the record look configured while first boot skipped the step: the image shipped with
+    # Edge installed and nothing in the log said why.
+    $edgeRecord = [pscustomobject]@{
+        remove = $true
+        script = $edgePath
+        file   = $edgeFile
+        sha256 = $edgeDownload.sha256
+        origin = [pscustomobject]@{ kind = 'download'; url = $edgeUrl; pinned = $edgeDownload.pinned }
+    }
     [void]$payloadFiles.Add([pscustomobject]@{
         name = 'edgeremover'; file = $edgeFile; path = $edgePath
         sha256 = $edgeDownload.sha256; sizeBytes = $edgeDownload.sizeBytes
@@ -424,9 +451,22 @@ foreach ($rule in $fontRules) {
 }
 
 $provisionConfig = [pscustomobject]@{
-    winget   = @(if ($provision -and (Test-Key -Object $provision -Key 'winget')) { $provision['winget'] } else { @() })
+    # Everything below is filtered through the resolved switches, so provision.json describes what
+    # this build actually intends to do rather than what the preset text happens to contain.
+    winget   = @(if ($provision -and (Test-Key -Object $provision -Key 'winget')) {
+            @($provision['winget'] | Where-Object { Test-ToggleEnabled -Resolution $toggles -Section 'winget' -Item $_ })
+        } else { @() })
     offline  = @($offlineEntries)
-    registry = @(if ($provision -and (Test-Key -Object $provision -Key 'registry')) { $provision['registry'] } else { @() })
+    # Only the user-hive rules are repeated at first logon. The offline pass writes them into the
+    # new-user profile template, but the theme Windows applies on the first logon overwrites
+    # several of them (AppsUseLightTheme, SystemUsesLightTheme, WallPaper), so first boot re-applies
+    # the same rules to the live HKCU. Machine hives need no second pass: nothing rewrites them
+    # while the machine boots into the desktop.
+    registry = @(Get-Section $preset 'registry' | Where-Object {
+            ([string]$_['hive']).ToLowerInvariant() -eq 'user' -and
+            (Test-ToggleEnabled -Resolution $toggles -Section 'registry' -Item $_)
+        })
+    languages = if ($languageConfig) { $languageConfig } else { $null }
     shell    = if ($provision -and (Test-Key -Object $provision -Key 'shell')) { $provision['shell'] } else { $null }
     features = @(if ($provision -and (Test-Key -Object $provision -Key 'features')) { $provision['features'] } else { @() })
     firewall = @(if ($provision -and (Test-Key -Object $provision -Key 'firewall')) { $provision['firewall'] } else { @() })
@@ -437,7 +477,9 @@ $provisionConfig = [pscustomobject]@{
     network  = if ($provision -and (Test-Key -Object $provision -Key 'network')) { $provision['network'] } else { $null }
     edge     = $edgeRecord
     onedrive = if ($provision -and (Test-Key -Object $provision -Key 'onedrive')) { $provision['onedrive'] } else { $null }
-    commands = @(if ($provision -and (Test-Key -Object $provision -Key 'commands')) { $provision['commands'] } else { @() })
+    commands = @(if ($provision -and (Test-Key -Object $provision -Key 'commands')) {
+            @($provision['commands'] | Where-Object { Test-ToggleEnabled -Resolution $toggles -Section 'commands' -Item $_ })
+        } else { @() })
 }
 Write-JsonFile -Path (Join-Path $stagingDir 'provision.json') -InputObject $provisionConfig
 Write-Detail "provision.json: winget=$($provisionConfig.winget.Count) offline=$($offlineEntries.Count) fonts=$($fontRecords.Count) features=$($provisionConfig.features.Count) commands=$($provisionConfig.commands.Count)"
@@ -459,13 +501,13 @@ try {
             throw "Appx rule needs either 'id' or 'match': $($rule | ConvertTo-Json -Compress)"
         }
         $selector = if ($byId) { [string]$rule['id'] } else { [string]$rule['match'] }
-        $enabled = $true
-        if (Test-Key -Object $rule -Key 'enabled') { $enabled = [bool]$rule['enabled'] }
         $reason = if (Test-Key -Object $rule -Key 'reason') { [string]$rule['reason'] } else { '' }
 
-        if (-not $enabled) {
-            Add-Result $appxResults $selector 'skipped' $reason
-            Write-Detail "skipped (disabled in preset): $selector"
+        if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'appx' -Item $rule)) {
+            $decidedBy = Get-ToggleDecision -Resolution $toggles -Section 'appx' -Item $rule
+            $detail = if ($reason) { "$reason; switched off by $decidedBy" } else { "switched off by $decidedBy" }
+            Add-Result $appxResults $selector 'skipped' $detail
+            Write-Detail "skipped (switch off via $decidedBy): $selector"
             continue
         }
 
@@ -488,6 +530,11 @@ try {
     Write-Step 'Optional features'
     foreach ($rule in (Get-Section $preset 'features')) {
         $name = [string]$rule['name']
+        if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'features' -Item $rule)) {
+            Add-Result $featureResults $name 'skipped' "switched off by $(Get-ToggleDecision -Resolution $toggles -Section 'features' -Item $rule)"
+            Write-Detail "skipped (switch off): $name"
+            continue
+        }
         $targetState = if (Test-Key -Object $rule -Key 'state') { [string]$rule['state'] } else { 'Disabled' }
         $feature = Get-WindowsOptionalFeature -Path $mountDir -FeatureName $name -ErrorAction SilentlyContinue
         if (-not $feature) {
@@ -512,6 +559,11 @@ try {
         $capabilities = @(Get-WindowsCapability -Path $mountDir)
         foreach ($rule in $capabilityRules) {
             $pattern = [string]$rule['name']
+            if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'capabilities' -Item $rule)) {
+                Add-Result $capabilityResults $pattern 'skipped' "switched off by $(Get-ToggleDecision -Resolution $toggles -Section 'capabilities' -Item $rule)"
+                Write-Detail "skipped (switch off): $pattern"
+                continue
+            }
             $hits = @($capabilities | Where-Object { $_.Name -like "$pattern*" })
             if ($hits.Count -eq 0) {
                 Add-Result $capabilityResults $pattern 'no-match' 'no capability matched'
@@ -526,6 +578,91 @@ try {
         }
     } else {
         Write-Detail 'no capability rules'
+    }
+
+    # ---- language packs ------------------------------------------------------------
+    # Installed offline from the Languages and Optional Features ISO (02b-fetch-fod unpacks it).
+    # This preset turns Windows Update off, so Add-WindowsCapability has nowhere to fetch from at
+    # first logon; -LimitAccess makes DISM fail loudly instead of quietly reaching for WU, which is
+    # also what keeps the build reproducible.
+    #
+    # Which capabilities a locale needs is discovered from the image plus the preset's patterns
+    # rather than hard-coded per language: the font capabilities are named after the script
+    # (Hans/Hant/Jpan/Kore/Cyrl), and a table of those names goes stale every release.
+    Write-Step 'Languages'
+    if ($languageConfig) {
+        $defaultPatterns = @('Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*')
+        if (Test-Key -Object $languageConfig -Key 'capabilities') {
+            $defaultPatterns = @($languageConfig['capabilities'] | Where-Object { $_ })
+        }
+        $allCapabilities = @(Get-WindowsCapability -Path $mountDir)
+        $capabilitySource = [string]$FodSource
+        if ($capabilitySource -and -not (Test-Path -LiteralPath $capabilitySource)) {
+            Write-Note "language source '$capabilitySource' does not exist, ignoring it"
+            $capabilitySource = ''
+        }
+        if (-not $capabilitySource) {
+            Write-Note 'no Features on Demand source: language packs cannot be installed into the image'
+        }
+
+        foreach ($entry in (Get-Section $languageConfig 'install')) {
+            $locale = [string]$entry['locale']
+            if (-not $locale) { throw 'languages.install entry without a locale' }
+
+            if ((Test-Key -Object $entry -Key 'enabled') -and -not [bool]$entry['enabled']) {
+                Add-Result $languageResults $locale 'skipped' 'switched off in preset'
+                Write-Detail "skipped (switch off): $locale"
+                continue
+            }
+
+            $patterns = if (Test-Key -Object $entry -Key 'capabilities') {
+                @($entry['capabilities'] | Where-Object { $_ })
+            } else { $defaultPatterns }
+
+            $selected = New-Object System.Collections.ArrayList
+            foreach ($capability in @($allCapabilities | Where-Object { $_.Name -like "*~~~$locale~" })) {
+                foreach ($pattern in $patterns) {
+                    if ($capability.Name -like $pattern) { [void]$selected.Add($capability); break }
+                }
+            }
+            if ($selected.Count -eq 0) {
+                Add-Result $languageResults $locale 'no-match' 'no capability for this locale in the image'
+                Write-Note "no-match (language): $locale"
+                continue
+            }
+
+            foreach ($capability in $selected) {
+                $name = [string]$capability.Name
+                if ($capability.State -eq 'Installed') {
+                    Add-Result $languageResults $name 'unchanged' "$locale already installed"
+                    Write-Detail "unchanged: $name"
+                    continue
+                }
+                if ($SkipLanguages -or -not $capabilitySource) {
+                    $why = if ($SkipLanguages) { 'language step skipped for this build' } else { 'no FoD source provided' }
+                    Add-Result $languageResults $name 'skipped' $why
+                    Write-Note "skipped (language): $name - $why"
+                    continue
+                }
+                $run = Invoke-Native -FilePath 'dism.exe' -ArgumentList @(
+                    '/English', "/Image:$mountDir", '/Add-Capability',
+                    "/CapabilityName:$name", "/Source:$capabilitySource", '/LimitAccess'
+                ) -AllowFailure
+                # Read back rather than trusting the exit code: an Add-Capability that returns 0 but
+                # leaves the capability absent has been seen with an incomplete cab set.
+                $capabilityNow = Get-WindowsCapability -Path $mountDir -Name $name -ErrorAction SilentlyContinue
+                $stateNow = if ($capabilityNow) { [string]$capabilityNow.State } else { 'absent' }
+                if ($run.ExitCode -eq 0 -and $stateNow -eq 'Installed') {
+                    Add-Result $languageResults $name 'installed' $locale
+                    Write-Detail "installed: $name"
+                } else {
+                    Add-Result $languageResults $name 'failed' "exit $($run.ExitCode), state $stateNow"
+                    Write-Note "failed (language): $name - exit $($run.ExitCode), state $stateNow"
+                }
+            }
+        }
+    } else {
+        Write-Detail 'no languages section'
     }
 
     # ---- offline registry ----------------------------------------------------------
@@ -555,6 +692,12 @@ try {
             Invoke-Native -FilePath 'reg.exe' -ArgumentList @('load', "HKLM\$hiveKey", $hiveFile) | Out-Null
             try {
                 foreach ($entry in $group.Group) {
+                    if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'registry' -Item $entry)) {
+                        $skippedLabel = "$hiveName\$([string]$entry['key'])" + $(if (Test-Key -Object $entry -Key 'name') { "\$($entry['name'])" } else { '' })
+                        Add-Result $registryResults $skippedLabel 'skipped' "switched off by $(Get-ToggleDecision -Resolution $toggles -Section 'registry' -Item $entry)"
+                        Write-Detail "skipped (switch off): $skippedLabel"
+                        continue
+                    }
                     $key = [string]$entry['key']
                     $regType = Convert-RegType -Type ([string]$entry['type'])
                     $value = [string]$entry['value']
@@ -617,6 +760,11 @@ try {
     if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'removePaths')) { $removePaths = @($imageConfig['removePaths']) }
     $prunedBytes = 0
     foreach ($relative in $removePaths) {
+        if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'path' -Item $relative)) {
+            Add-Result $pruneResults $relative 'skipped' "switched off by $(Get-ToggleDecision -Resolution $toggles -Section 'path' -Item $relative)"
+            Write-Detail "skipped (switch off): $relative"
+            continue
+        }
         $target = Join-Path $mountDir $relative
         if (-not (Test-Path -LiteralPath $target)) {
             Add-Result $pruneResults $relative 'no-match' 'path not present in image'
@@ -715,11 +863,23 @@ if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'recompress') -and [bo
     Write-Detail 'recompression skipped (recompress disabled)'
 }
 
+# The full switch table is its own file: it is the list a reader needs in order to know which
+# selector turns a given rule off, and at ~170 rows it would drown service.json.
+$toggleReport = @(Get-ToggleReport -Resolution $toggles)
+Write-JsonFile -Path (Join-Path $reportDir 'toggles.json') -InputObject ([pscustomobject]@{
+    preset         = (Split-Path -Leaf $PresetPath)
+    activeProfiles = @($toggles.active)
+    steps          = @($toggles.steps)
+    switches       = $toggleReport
+    resolvedAt     = (Get-Date).ToUniversalTime().ToString('o')
+})
+
 Write-JsonFile -Path (Join-Path $reportDir 'service.json') -InputObject ([pscustomobject]@{
     preset       = [pscustomobject]@{ file = (Split-Path -Leaf $PresetPath); sha256 = Get-Sha256 -Path $PresetPath }
     appx         = @($appxResults)
     features     = @($featureResults)
     capabilities = @($capabilityResults)
+    languages    = @($languageResults)
     registry     = @($registryResults)
     payload      = @($payloadResults)
     payloadFiles = @($payloadFiles)
@@ -727,6 +887,12 @@ Write-JsonFile -Path (Join-Path $reportDir 'service.json') -InputObject ([pscust
     pruned       = @($pruneResults)
     wallpaper    = $wallpaperRecord
     edge         = $edgeRecord
+    toggles      = [pscustomobject]@{
+        activeProfiles = @($toggles.active)
+        enabled        = @($toggleReport | Where-Object { $_.enabled }).Count
+        disabled       = @($toggleReport | Where-Object { -not $_.enabled }).Count
+        reportedIn     = 'toggles.json'
+    }
     image        = if ($imageConfig) { $imageConfig } else { $null }
     optimizeBoot = $bootOptimize
     wim          = [pscustomobject]@{ sizeBytes = (Get-Item -LiteralPath $wimPath).Length; sha256 = Get-Sha256 -Path $wimPath }
@@ -740,9 +906,11 @@ function Get-Count {
 
 Write-Step 'Servicing summary'
 Write-Detail "appx:       removed=$(Get-Count $appxResults 'removed') skipped=$(Get-Count $appxResults 'skipped') no-match=$(Get-Count $appxResults 'no-match')"
-Write-Detail "features:   changed=$(Get-Count $featureResults 'disabled') no-match=$(Get-Count $featureResults 'no-match')"
+Write-Detail "features:   changed=$(Get-Count $featureResults 'disabled') skipped=$(Get-Count $featureResults 'skipped') no-match=$(Get-Count $featureResults 'no-match')"
 Write-Detail "capability: removed=$(Get-Count $capabilityResults 'removed') no-match=$(Get-Count $capabilityResults 'no-match')"
-Write-Detail "registry:   set=$(Get-Count $registryResults 'set') unverified=$(Get-Count $registryResults 'unverified') failed=$(Get-Count $registryResults 'failed')"
+Write-Detail "languages:  installed=$(Get-Count $languageResults 'installed') unchanged=$(Get-Count $languageResults 'unchanged') skipped=$(Get-Count $languageResults 'skipped') failed=$(Get-Count $languageResults 'failed')"
+Write-Detail "registry:   set=$(Get-Count $registryResults 'set') skipped=$(Get-Count $registryResults 'skipped') unverified=$(Get-Count $registryResults 'unverified') failed=$(Get-Count $registryResults 'failed')"
+Write-Detail "switches:   enabled=$(@($toggleReport | Where-Object { $_.enabled }).Count) disabled=$(@($toggleReport | Where-Object { -not $_.enabled }).Count) profiles=$($toggles.active -join ',')"
 Write-Detail "boot opt:   $bootOptimize"
 Write-Detail "wim size:   $(Get-SizeMb -Path $wimPath) MB"
 

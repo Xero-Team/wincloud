@@ -80,7 +80,12 @@ function Invoke-PowerToysDsc {
         }
     } | ConvertTo-Json -Depth 8 -Compress
     Write-PowerToysLog "dsc set $Module : $payload"
-    $output = & $dsc set --resource 'settings' --module $Module --input $payload 2>&1
+    # PowerShell 5.1 strips the double quotes of a native argument that itself contains quotes, and
+    # DSC then rejects `{settings:...}` with "'s' is an invalid start of a property name". Passing
+    # the JSON wrapped in quotes with every inner quote backslash-escaped makes the C runtime hand
+    # DSC the original text.
+    $quoted = '"' + ($payload -replace '"', '\"') + '"'
+    $output = & $dsc set --resource 'settings' --module $Module --input $quoted 2>&1
     $code = $LASTEXITCODE
     $output | ForEach-Object { if ("$_".Trim()) { Write-PowerToysLog "  $_" } }
     return $code

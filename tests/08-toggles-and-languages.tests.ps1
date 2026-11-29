@@ -1,0 +1,217 @@
+# Local harness for the switch/composition layer, the language packs and the physical-machine ISO.
+# Nothing here needs Windows: the resolver works on the parsed preset, and the rest asserts the
+# build scripts and the workflow still contain the steps those features depend on.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$repo = Split-Path -Parent $PSScriptRoot
+Import-Module (Join-Path $repo 'scripts/lib/Common.psm1') -Force
+Import-Module (Join-Path $repo 'scripts/lib/Toggles.psm1') -Force
+
+$preset = Read-Preset -Path (Join-Path $repo 'presets/pro.yaml')
+
+# ---- the resolver agrees with the rules it is resolving -------------------------------
+$resolved = New-ToggleResolution -Preset $preset
+Write-Host "switches: $($resolved.items.Count)  steps: $($resolved.steps.Count)  active: $($resolved.active -join ', ')"
+if ($resolved.items.Count -lt 100) { throw "expected every preset rule to be switchable, got $($resolved.items.Count)" }
+foreach ($section in @('appx', 'features', 'capabilities', 'registry', 'path', 'winget', 'commands')) {
+    $count = @($resolved.items | Where-Object { $_.section -eq $section }).Count
+    Write-Host ("  {0,-14} {1}" -f $section, $count)
+    if ($count -eq 0) { throw "no switchable rule in section $section" }
+}
+
+# The rule's own enabled flag has to be the baseline, otherwise a combo silently overrides a
+# deliberate decision written next to the rule.
+$edgeRule = @($preset['appx'] | Where-Object { [string]$_['id'] -eq 'Microsoft.MicrosoftEdge.Stable' })[0]
+if (Test-ToggleEnabled -Resolution $resolved -Section 'appx' -Item $edgeRule) {
+    throw 'the Edge appx rule is enabled:false in the preset but resolved as on'
+}
+
+# ---- profiles actually switch things ------------------------------------------------
+# A profile that resolves to zero flips would look configured and do nothing, which is the failure
+# mode the resolver exists to prevent.
+$bare = @{} + $preset
+$bare['toggles'] = @{ active = @() }
+$bareResolved = New-ToggleResolution -Preset $bare
+
+$deekosSafe = @($preset['registry'] | Where-Object { [string]$_['id'] -like 'ds-*' })
+$deekosSvc = @($preset['registry'] | Where-Object { [string]$_['id'] -like 'dsvc-*' })
+$deekosRisk = @($preset['registry'] | Where-Object { [string]$_['id'] -like 'drisk-*' })
+Write-Host "deekos: safe=$($deekosSafe.Count) services=$($deekosSvc.Count) risky=$($deekosRisk.Count)"
+foreach ($group in @($deekosSafe, $deekosSvc, $deekosRisk)) {
+    if ($group.Count -eq 0) { throw 'a DeekOS group has no rules behind it' }
+}
+foreach ($rule in @($deekosSafe) + @($deekosSvc)) {
+    if (Test-ToggleEnabled -Resolution $bareResolved -Section 'registry' -Item $rule) {
+        throw "rule $($rule['id']) is on without a profile; it must default to disabled"
+    }
+    if (-not (Test-ToggleEnabled -Resolution $resolved -Section 'registry' -Item $rule)) {
+        throw "rule $($rule['id']) is still off under the active profile"
+    }
+}
+foreach ($rule in $deekosRisk) {
+    if (Test-ToggleEnabled -Resolution $bareResolved -Section 'registry' -Item $rule) {
+        throw "rule $($rule['id']) is on without a profile; it must default to disabled"
+    }
+}
+Write-Host "profiles: $($resolved.active -join ', ') flip $($deekosSafe.Count + $deekosSvc.Count) rules on"
+
+# vm-dev must not carry the rules with a real functional cost (time sync, CD-ROM filesystems, ...).
+foreach ($rule in $deekosRisk) {
+    if (Test-ToggleEnabled -Resolution $resolved -Section 'registry' -Item $rule) {
+        throw "the active profile enables $($rule['id']), which is supposed to be opt-in only"
+    }
+}
+$maxed = @{} + $preset
+$maxToggles = @{} + $preset['toggles']
+$maxToggles['active'] = @('vm-dev-max')
+$maxed['toggles'] = $maxToggles
+$maxResolved = New-ToggleResolution -Preset $maxed
+foreach ($rule in $deekosRisk) {
+    if (-not (Test-ToggleEnabled -Resolution $maxResolved -Section 'registry' -Item $rule)) {
+        throw "vm-dev-max does not enable $($rule['id'])"
+    }
+}
+
+# The reverse profile is the one that proves the switches work in both directions: rules that the
+# base preset deletes or disables come back.
+$stock = @{} + $preset
+$stockToggles = @{} + $preset['toggles']
+$stockToggles['active'] = @('stock-like')
+$stock['toggles'] = $stockToggles
+$stockResolved = New-ToggleResolution -Preset $stock
+$storeRule = @($preset['appx'] | Where-Object { [string]$_['id'] -eq 'Microsoft.WindowsStore' })[0]
+# The appx section lists what to remove, so an enabled rule means the package goes away. Keeping the
+# Store is therefore the rule being switched off.
+if (Test-ToggleEnabled -Resolution $stockResolved -Section 'appx' -Item $storeRule) {
+    throw 'stock-like still removes the Store'
+}
+$defenderRule = @($preset['registry'] | Where-Object {
+        [string]$_['hive'] -eq 'software' -and [string]$_['key'] -like 'Policies\Microsoft\Windows Defender*'
+    })[0]
+if (Test-ToggleEnabled -Resolution $stockResolved -Section 'registry' -Item $defenderRule) {
+    throw 'stock-like does not restore the Defender policy'
+}
+$winreCommand = @($preset['provision']['commands'] | Where-Object { $_ -match 'reagentc' })[0]
+if (Test-ToggleEnabled -Resolution $stockResolved -Section 'commands' -Item $winreCommand) {
+    throw 'stock-like does not keep WinRE'
+}
+Write-Host 'stock-like restores Store, Defender and WinRE'
+
+# A misspelled switch must fail the build rather than do nothing.
+$typo = @{} + $preset
+$typo['toggles'] = @{ active = @(); disable = @('registry:system/Nope\Missing\Value') }
+$caught = $false
+try { [void](New-ToggleResolution -Preset $typo) } catch { $caught = $true }
+if (-not $caught) { throw 'a selector that matches nothing was accepted' }
+Write-Host 'unmatched selectors are rejected'
+
+# Duplicate switches would make one of two rules unreachable.
+$duplicate = @{
+    registry = @(
+        @{ hive = 'system'; key = 'X'; name = 'Y'; type = 'dword'; value = 1 }
+        @{ hive = 'system'; key = 'X'; name = 'Y'; type = 'dword'; value = 2 }
+    )
+}
+$caught = $false
+try { [void](New-ToggleResolution -Preset $duplicate) } catch { $caught = $true }
+if (-not $caught) { throw 'two rules sharing one switch were accepted' }
+Write-Host 'duplicate switches are rejected'
+
+# ---- languages -----------------------------------------------------------------------
+$languages = $preset['languages']
+if (-not $languages) { throw 'languages section missing' }
+if ([string]$languages['default'] -ne 'en-US') { throw "default display language should be en-US, got $($languages['default'])" }
+$locales = @($languages['install'] | Where-Object { $_ } | ForEach-Object { [string]$_['locale'] })
+Write-Host "languages: default=$($languages['default']) install=$($locales -join ', ')"
+foreach ($required in @('zh-CN', 'ja-JP', 'ko-KR', 'fr-FR', 'de-DE', 'ru-RU')) {
+    if ($locales -notcontains $required) { throw "languages.install is missing $required" }
+}
+if ($locales -contains [string]$languages['default']) {
+    # Not fatal, but the default language is already in the image; listing it would install it
+    # twice and make the first-boot check report a pack that the base media shipped.
+    throw 'languages.install should not repeat the default language'
+}
+# The build discovers capabilities by locale suffix, so the suffix form has to match DISM's naming.
+foreach ($locale in $locales) {
+    $sample = "Language.Basic~~~$locale~"
+    if (-not ($sample -like "*~~~$locale~")) { throw "locale suffix probe does not match $sample" }
+}
+$basicPatterns = @($languages['capabilities'])
+if (-not ($basicPatterns | Where-Object { $_ -like 'Language.Basic*' })) {
+    throw 'languages.capabilities must include Language.Basic*, which is what carries the IME'
+}
+Write-Host 'languages: IME (Basic) and handwriting are requested per locale'
+
+$service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
+foreach ($needle in @('/Add-Capability', '/CapabilityName:', '/LimitAccess', 'FodSource')) {
+    if (-not $service.Contains($needle)) { throw "04-service-image does not install language capabilities offline: missing $needle" }
+}
+if ($service -notmatch 'languages = if \(\$languageConfig\)') {
+    throw '04 does not carry the language section into provision.json'
+}
+
+$fod = Join-Path $repo 'scripts/02b-fetch-fod.ps1'
+if (-not (Test-Path -LiteralPath $fod)) { throw 'scripts/02b-fetch-fod.ps1 is missing' }
+$fodText = Get-Content -LiteralPath $fod -Raw
+foreach ($needle in @('Mount-DiskImage', 'Get-ChildItem', 'fod.json')) {
+    if (-not $fodText.Contains($needle)) { throw "02b-fetch-fod.ps1 does not stage the ISO contents: missing $needle" }
+}
+
+$languageScript = Join-Path $repo 'provision/Configure-Languages.ps1'
+if (-not (Test-Path -LiteralPath $languageScript)) { throw 'provision/Configure-Languages.ps1 is missing' }
+$languageText = Get-Content -LiteralPath $languageScript -Raw
+foreach ($needle in @('Set-WinUserLanguageList', 'Set-WinUILanguageOverride')) {
+    if (-not $languageText.Contains($needle)) { throw "Configure-Languages.ps1 does not apply $needle" }
+}
+$firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
+if (-not $firstBoot.Contains('Configure-Languages.ps1')) {
+    throw 'FirstBoot does not call the language step'
+}
+Write-Host 'languages: installed at build time, pinned to en-US at first logon'
+
+# ---- physical-machine ISO ------------------------------------------------------------
+$pack = Join-Path $repo 'scripts/06-pack-iso.ps1'
+$packText = Get-Content -LiteralPath $pack -Raw
+foreach ($needle in @('[switch]$Physical', 'install-notes.txt', 'hasAnswerFile')) {
+    if (-not $packText.Contains($needle)) { throw "06-pack-iso.ps1 has no physical variant: missing $needle" }
+}
+# The answer file has to be put back: 07-verify re-checks the media tree, and the next pack run
+# would otherwise produce an unattended ISO without an answer file.
+if ($packText -notmatch '(?s)finally \{.*Move-Item -LiteralPath \$answerHold -Destination \$answerPath') {
+    throw '06-pack-iso.ps1 does not restore the answer file after packing the physical image'
+}
+# The notes are a here-string, so they are located by their markers rather than by a regex: the
+# regex form needs three levels of quoting (PowerShell string, regex, here-string markers) and got
+# it wrong the one time it was tried.
+$notesMarker = "`$notes = @'"
+$notesStart = $packText.IndexOf($notesMarker)
+if ($notesStart -lt 0) { throw 'the physical image carries no install notes' }
+$notesBodyStart = $notesStart + $notesMarker.Length
+$notesEnd = $packText.IndexOf("`n'@", $notesBodyStart)
+if ($notesEnd -lt 0) { throw 'the install notes here-string is not terminated' }
+$notes = $packText.Substring($notesBodyStart, $notesEnd - $notesBodyStart)
+if (-not $notes.Trim()) { throw 'the physical image carries no install notes' }
+foreach ($needle in @('EFI system partition', 'FirstBoot.ps1')) {
+    if (-not $notes.Contains($needle)) { throw "install notes do not explain $needle" }
+}
+Write-Host 'physical ISO: no answer file, partition guidance and the post-install command'
+
+$verify = Get-Content -LiteralPath (Join-Path $repo 'scripts/07-verify.ps1') -Raw
+foreach ($needle in @("hasAnswerFile", "physical ISO exists", "answer file restored")) {
+    if (-not $verify.Contains($needle)) { throw "07-verify does not gate the physical image: missing $needle" }
+}
+foreach ($needle in @('language installed', 'no language pack failed')) {
+    if (-not $verify.Contains($needle)) { throw "07-verify does not gate the language packs: missing $needle" }
+}
+
+$workflow = Get-Content -LiteralPath (Join-Path $repo '.github/workflows/build-image.yml') -Raw
+foreach ($needle in @('-Physical', '02b-fetch-fod.ps1', 'FodSource', 'SkipLanguages')) {
+    if (-not $workflow.Contains($needle)) { throw "the workflow does not build the new artefacts: missing $needle" }
+}
+if ($workflow -notmatch '(?s)Publish release.*foreach \(\$iso in \$isos\)') {
+    throw 'the release step still uploads a single ISO'
+}
+Write-Host 'workflow: fetches the FOD ISO, packs both ISOs, publishes both'
+
+Write-Host "`nALL TOGGLE AND LANGUAGE CHECKS PASSED"

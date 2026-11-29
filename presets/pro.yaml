@@ -25,6 +25,12 @@ image:
     - 'Windows\Web\Wallpaper'
     - 'Windows\Web\4K'
     - 'Windows\Web\Screen'
+    # OneDrive 的安装器。它不是 appx，也没有可移除的预置包：OOBE 期间由这个 Win32 程序给
+    # 每个用户装一份。留到首启再卸载等于先装后卸，而且 OOBE 的 UserOOBEBroker 会把
+    # FileCoAuthLib64.dll 映射进进程，卸载脚本删不掉（实测 Access denied）。
+    # 在镜像里删掉这两个文件，OOBE 就没有东西可跑，OneDrive 从未被安装。
+    - 'Windows\System32\OneDriveSetup.exe'
+    - 'Windows\SysWOW64\OneDriveSetup.exe'
   # 纯色桌面图片。只留 Background 颜色不够：Windows 11 默认的桌面是 Spotlight，
   # 首次登录后会把 WallPaper 改成 Spotlight 的图片（实测 HKCU 被写成 DesktopSpotlight\Assets\Images）。
   # 所以构建时生成一张纯黑 PNG 放进首启 payload，新用户的 WallPaper 直接指向它。
@@ -35,6 +41,72 @@ image:
   # \Windows\System32\Recovery\winre.wim 来构建 SafeOS，文件不在就直接失败
   # （CExtractFilesFromWIM 0x80070003，界面报 "Windows 11 installation has failed"）。
   # 所以移除动作放在首启：provision.commands 里的 reagentc /disable，见下。
+
+# 开关与组合。
+#
+# 下面每个段（appx / features / capabilities / registry / image.removePaths /
+# provision.winget / provision.offline / provision.commands）里的每一条都是独立开关：
+# 规则自带 enabled 决定默认值，toggles 里的组合（group）按选择批量翻转，toggles.enable /
+# toggles.disable 做最后的单项覆盖。开关的写法见 scripts/lib/Toggles.psm1 顶部注释：
+#
+#   appx:Microsoft.Bing*                        appx 规则（DisplayName 或通配）
+#   feature:WorkFolders-Client                  可选功能
+#   capability:Language.Basic~~~zh-CN~          按需功能
+#   registry:system/ControlSet001\Services\SysMain\Start   注册表值
+#   path:Windows\Web\Wallpaper                  构建期删除的路径
+#   winget:Microsoft.PowerToys                  首启 winget 安装项
+#   command:*reagentc*                          首启命令
+#   id:ds-*                                     规则自带 id 的开关
+#
+# 一个匹配不到任何规则的开关会直接失败：写错的开关静默无效，正是本仓库拒绝的那种"看起来配好了"。
+toggles:
+  # 本 preset 选用的套餐（profile）。套餐是组合的组合，便于一份 preset 出几种口味。
+  active: [vm-dev]
+
+  profiles:
+    # 当前产物：既有配置 + 直接从 DeekOS 清单里筛出来、有机制支撑的调优与服务禁用。
+    vm-dev: [deekos-safe, deekos-services]
+    # 再加上代价明确的那批（关时间同步 / IPv6 过渡 / CD-ROM 文件系统…），只在明确需要时用。
+    vm-dev-max: [deekos-safe, deekos-services, deekos-risky]
+    # 反向组合：把删掉/关掉的东西全部打开，用于对比"原版长什么样"。
+    stock-like: [keep-apps, keep-defender, keep-windows-update, keep-winre, keep-wallpapers, keep-onedrive-setup]
+
+  groups:
+    deekos-safe:
+      enable: ['id:ds-*']
+    deekos-services:
+      enable: ['id:dsvc-*']
+    deekos-risky:
+      enable: ['id:drisk-*']
+
+    keep-apps:
+      disable: ['appx:*']
+    keep-defender:
+      disable:
+        - 'registry:software/Policies\Microsoft\Windows Defender*'
+        - 'registry:system/ControlSet001\Services\Wd*\Start'
+        - 'registry:system/ControlSet001\Services\WinDefend\Start'
+        - 'registry:system/ControlSet001\Services\SecurityHealthService\Start'
+    keep-windows-update:
+      disable:
+        - 'registry:software/Policies\Microsoft\Windows\WindowsUpdate*'
+        - 'registry:system/ControlSet001\Services\wuauserv\Start'
+        - 'registry:system/ControlSet001\Services\UsoSvc\Start'
+        - 'registry:system/ControlSet001\Services\WaaSMedicSvc\Start'
+    keep-winre:
+      disable:
+        - 'command:*reagentc*'
+        - 'command:*Winre.wim*'
+        - 'command:*WindowsRE*'
+    keep-wallpapers:
+      disable:
+        - 'path:Windows\Web\Wallpaper'
+        - 'path:Windows\Web\4K'
+        - 'path:Windows\Web\Screen'
+    keep-onedrive-setup:
+      disable:
+        - 'path:Windows\System32\OneDriveSetup.exe'
+        - 'path:Windows\SysWOW64\OneDriveSetup.exe'
 
 appx:
   # --- 消费级预装与推荐内容 ---
@@ -90,9 +162,35 @@ features:
   - name: Internet-Explorer-Optional-amd64
 
 capabilities:
-  # 语言体验包按需保留；这里只移除明显用不到的可选组件
+  # 语言体验包不在这里删：语言相关的能力由下面的 languages 段统一管（构建期从 FoD ISO 注入），
+  # 这里只留明显用不到的可选组件。zh-CN 现在是默认保留的语言，所以这条是关闭状态。
   - name: Language.Basic~~~zh-CN~
     enabled: false
+
+# 语言包、输入法与手写识别。
+#
+# 构建期用 DISM /Add-WindowsCapability /Source:<FoD ISO 解出来的 cab 目录> 离线注入，
+# 不从 Windows Update 拉：preset 关掉了 WU，首启也不一定有网络。
+# FoD ISO（"语言和可选功能"盘）由 CIS 之外的变量 FOD_ISO_URL / FOD_ISO_SHA256 提供，
+# 见 scripts/02b-fetch-fod.ps1；没有它时构建会跳过语言包并把原因写进报告。
+languages:
+  # 默认显示语言 = 镜像语言。首启把用户语言列表写成 default 在最前、其余按下面顺序排列，
+  # 所以新装好的系统仍然是英文界面，其它语言只作为可切换项存在。
+  default: en-US
+  # 每个 locale 默认装哪些能力。Language.Basic* 里带着该语言的 IME（微软拼音 / 日语 IME /
+  # 韩语 IME），Language.Handwriting* 是手写识别，Language.Fonts* 是该文字的字体。
+  capabilities: ['Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*']
+  install:
+    - locale: zh-CN
+    - locale: ja-JP
+    - locale: ko-KR
+    # 拉丁语系的字体是核心组件，没有独立的 font capability，装 Basic 就够。
+    - locale: fr-FR
+      capabilities: ['Language.Basic*']
+    - locale: de-DE
+      capabilities: ['Language.Basic*']
+    - locale: ru-RU
+      capabilities: ['Language.Basic*', 'Language.Fonts*']
 
 registry:
   # 系统级：关闭休眠（省下与内存等大的 hiberfil.sys，也让无人值守的电源行为更可预测）
@@ -508,6 +606,402 @@ registry:
     type: dword
     value: 0
 
+  # --- 从 DeekOS_Beta6.0.esd 的清单里筛出来的项（id: ds-*) ---
+  #
+  # 来源：把那个 ESD 的 SOFTWARE / NTUSER.DAT 解开后逐键读出来的值，不是从网上抄的清单。
+  # 每条都默认关闭，由 toggles.profiles.vm-dev 里的 deekos-safe 组合打开 —— 这样关掉那个
+  # 组合就回到本 preset 原来的行为，不需要逐条改 enabled。
+  #
+  # 没有采纳的那条也记在这里：DeekOS 把 EnableLUA 设成 0（等于关掉 UAC）。UAC 关掉后
+  # winget 的提权安装、Store 应用、部分 MSI 会走不同的路径，且这是一个真实的安全降级，
+  # 所以本 preset 不提供这个开关。
+
+  # 推荐内容/推广位：策略层关掉后，桌面 Spotlight、"为你推荐"、设置里的推广卡片一起消失。
+  - id: ds-cloudcontent-softlanding
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\CloudContent'
+    name: DisableSoftLanding
+    type: dword
+    value: 1
+  - id: ds-cloudcontent-optimized
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\CloudContent'
+    name: DisableCloudOptimizedContent
+    type: dword
+    value: 1
+  - id: ds-cloudcontent-accountstate
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\CloudContent'
+    name: DisableConsumerAccountStateContent
+    type: dword
+    value: 1
+  - id: ds-cloudcontent-tailored
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\CloudContent'
+    name: DisableTailoredExperiencesWithDiagnosticData
+    type: dword
+    value: 1
+  - id: ds-cloudcontent-thirdparty
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\CloudContent'
+    name: DisableThirdPartySuggestions
+    type: dword
+    value: 1
+  # Windows Copilot（appx 已经删了；这个是策略层的开关，防止组件回装后复活）
+  - id: ds-copilot-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\WindowsCopilot'
+    name: TurnOffWindowsCopilot
+    type: dword
+    value: 1
+  # Cortana 与云端搜索
+  - id: ds-cortana-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\Windows Search'
+    name: AllowCortana
+    type: dword
+    value: 0
+  - id: ds-cloudsearch-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\Windows Search'
+    name: AllowCloudSearch
+    type: dword
+    value: 0
+  # 活动历史记录：本机记录、上传、跨设备接续，三个开关都在这里
+  - id: ds-activity-feed-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\System'
+    name: EnableActivityFeed
+    type: dword
+    value: 0
+  - id: ds-activity-publish-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\System'
+    name: PublishUserActivities
+    type: dword
+    value: 0
+  - id: ds-activity-upload-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\System'
+    name: UploadUserActivities
+    type: dword
+    value: 0
+  # 资讯与兴趣（任务栏/锁屏的新闻流）
+  - id: ds-feeds-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\Windows Feeds'
+    name: EnableFeeds
+    type: dword
+    value: 0
+  - id: ds-news-interests-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\Dsh'
+    name: AllowNewsAndInterests
+    type: dword
+    value: 0
+  # 广告 ID
+  - id: ds-advertising-id-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\AdvertisingInfo'
+    name: DisabledByGroupPolicy
+    type: dword
+    value: 1
+  # 应用程序兼容性遥测（AIT）：为每个跑过的程序上传一条记录，本地没有用户可见收益
+  - id: ds-ait-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\AppCompat'
+    name: AITEnable
+    type: dword
+    value: 0
+  # 客户体验改善计划
+  - id: ds-ceip-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\SQMClient\Windows'
+    name: CEIPEnable
+    type: dword
+    value: 0
+  # 输入个性化（输入法学习用户词库并上传）
+  - id: ds-input-personalization-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\InputPersonalization'
+    name: AllowInputPersonalization
+    type: dword
+    value: 0
+  # "打开方式"里不推广 Store
+  - id: ds-store-openwith-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\Explorer'
+    name: NoUseStoreOpenWith
+    type: dword
+    value: 1
+  # 云端推送通知（应用通过 WNS 弹的通知）；本地通知不受影响
+  - id: ds-wns-app-notification-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\CurrentVersion\PushNotifications'
+    name: NoCloudApplicationNotification
+    type: dword
+    value: 1
+  # 活动桌面（Active Desktop 的遗留组件，Win11 上已经没有界面，值只影响兼容性探测）
+  - id: ds-activedesktop-off
+    enabled: false
+    hive: software
+    key: 'Microsoft\Windows\CurrentVersion\Policies\Explorer'
+    name: NoActiveDesktop
+    type: dword
+    value: 1
+  # Windows 错误报告：关掉上传通道（本地转储照旧生成）
+  - id: ds-wer-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\Windows Error Reporting'
+    name: Disabled
+    type: dword
+    value: 1
+  # 驱动更新不查 Windows Update（本 preset 的 WU 本来就是关的，这条是把"驱动搜索顺序"
+  # 也钉死，免得设备管理器绕过策略去联网）
+  - id: ds-driver-wu-search-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\DriverSearching'
+    name: DontSearchWindowsUpdate
+    type: dword
+    value: 1
+  # 系统还原点：一次性虚拟机里没有意义，且每次装驱动都会吃掉几个 GB
+  - id: ds-systemrestore-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows NT\SystemRestore'
+    name: DisableSR
+    type: dword
+    value: 1
+
+  # --- 新用户默认界面（id: ds-*) ---
+  # 任务栏/时钟那几项本 preset 上面已经写了（TaskbarDa/TaskbarMn/ShowTaskViewButton/
+  # ShowCopilotButton/ShowSecondsInSystemClock），这里只补 DeekOS 有、本 preset 之前没有的两项。
+  - id: ds-start-trackprogs-off
+    enabled: false
+    hive: user
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: Start_TrackProgs
+    type: dword
+    value: 0
+  - id: ds-start-notify-newapps-off
+    enabled: false
+    hive: user
+    key: 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: Start_NotifyNewApps
+    type: dword
+    value: 0
+
+  # --- 服务禁用（id: dsvc-*） ---
+  # 这批的共同点：在不做域管理、不做远程收集、不用兼容性助手的单机开发/测试环境里，它们
+  # 只消耗内存和磁盘，关掉没有用户可见的损失。各自的代价写在每条下面。
+  #
+  # 遥测：DiagTrack 是连接体验与错误上报的总线，dmwappushservice 是它的推送端
+  - id: dsvc-diagtrack-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\DiagTrack'
+    name: Start
+    type: dword
+    value: 4
+  - id: dsvc-dmwappush-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\dmwappushservice'
+    name: Start
+    type: dword
+    value: 4
+  # SysMain（原 Superfetch）：预读文件进内存。机械盘上有用，虚拟盘/SSD 上只是白占内存。
+  - id: dsvc-sysmain-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\SysMain'
+    name: Start
+    type: dword
+    value: 4
+  # 错误报告服务：本地转储仍会生成，只是不再有服务去收集和上传
+  - id: dsvc-wersvc-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\WerSvc'
+    name: Start
+    type: dword
+    value: 4
+  # 程序兼容性助手：只在旧程序首次运行时弹"这个程序可能不兼容"
+  - id: dsvc-pcasvc-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\PcaSvc'
+    name: Start
+    type: dword
+    value: 4
+  # 分布式链接跟踪：Windows 快捷方式跨卷重命名后还能找到目标，单机无跨卷场景
+  - id: dsvc-trkwks-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\TrkWks'
+    name: Start
+    type: dword
+    value: 4
+  # 事件收集器（WEF）：往别的服务器转发事件日志，本机不收集就没有用途
+  - id: dsvc-wecsvc-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\Wecsvc'
+    name: Start
+    type: dword
+    value: 4
+  # 流量使用统计（设置 > 网络里的"数据使用量"）
+  - id: dsvc-dusmsvc-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\DusmSvc'
+    name: Start
+    type: dword
+    value: 4
+  # 路由和远程访问：本机不做 VPN/拨号服务器
+  - id: dsvc-remoteaccess-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\RemoteAccess'
+    name: Start
+    type: dword
+    value: 4
+  # WCF 端口共享
+  - id: dsvc-tcpportsharing-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\NetTcpPortSharing'
+    name: Start
+    type: dword
+    value: 4
+  # 时区自动更新：装好系统后时区不会再因为系统更新而变
+  - id: dsvc-tzautoupdate-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\tzautoupdate'
+    name: Start
+    type: dword
+    value: 4
+  # 诊断服务与 VS 诊断中心收集器：Visual Studio 的性能分析器会用到，VS Code 不用
+  - id: dsvc-diagsvc-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\diagsvc'
+    name: Start
+    type: dword
+    value: 4
+  - id: dsvc-diagstandardcollector-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\diagnosticshub.standardcollector.service'
+    name: Start
+    type: dword
+    value: 4
+  # 容器网络网关助手：不跑 Windows 容器就没有用途
+  - id: dsvc-cnghwassist-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\cnghwassist'
+    name: Start
+    type: dword
+    value: 4
+
+  # --- 代价明确的禁用项（id: drisk-*） ---
+  # DeekOS 这批也关了，但每一条都有真实的功能损失，所以默认不打开：
+  # 只有 toggles.profiles.vm-dev-max 或 toggles.enable 里显式选中才会生效。
+  #
+  # 时间同步：关掉后系统时钟靠 RTC 漂移，TLS 校验、git 提交、winget 清单都会受影响
+  - id: drisk-w32time-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\W32Time'
+    name: Start
+    type: dword
+    value: 4
+  # SENS：一部分程序靠它拿登录/网络状态变化通知
+  - id: drisk-sens-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\SENS'
+    name: Start
+    type: dword
+    value: 4
+  # iphlpsvc：IPv6 过渡（Teredo/ISATAP/6to4）与部分 VPN 依赖它
+  - id: drisk-iphlpsvc-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\iphlpsvc'
+    name: Start
+    type: dword
+    value: 4
+  # CDFS/UDFS：关掉后资源管理器挂载 ISO/光盘会失败（本项目在虚拟机里经常挂 ISO）
+  - id: drisk-cdfs-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\cdfs'
+    name: Start
+    type: dword
+    value: 4
+  - id: drisk-udfs-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\udfs'
+    name: Start
+    type: dword
+    value: 4
+  # ws2ifsl：老的分层服务提供者（LSP）程序加载失败
+  - id: drisk-ws2ifsl-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\ws2ifsl'
+    name: Start
+    type: dword
+    value: 4
+  # 诊断策略服务：网络诊断、Get-NetConnectionProfile 一类 cmdlet 会挂起或报错
+  - id: drisk-dps-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\DPS'
+    name: Start
+    type: dword
+    value: 4
+  # 诊断策略宿主（性能计数器、部分诊断工具）
+  - id: drisk-wdi-host-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\WdiServiceHost'
+    name: Start
+    type: dword
+    value: 4
+  - id: drisk-wdi-system-off
+    enabled: false
+    hive: system
+    key: 'ControlSet001\Services\WdiSystemHost'
+    name: Start
+    type: dword
+    value: 4
+
 # 以下段落只在目标机首启时执行（CI 不启动虚拟机）。
 provision:
   # winget 安装，需要目标机联网。顺序有意义：
@@ -525,6 +1019,14 @@ provision:
     # 日常浏览用 Thorium（Chromium 分支，winget 清单里同时提供 user/machine 两种安装范围）。
     - Microsoft.EdgeWebView2Runtime
     - Alex313031.Thorium
+    # .NET 运行时。按 Microsoft 的支持策略（2026-11-10 更新）：只有 .NET 10（LTS）与
+    # .NET 11（STS）还在支持期内，.NET 8/9 已于 2026-11-10 结束支持，所以只装这两个。
+    # Desktop Runtime 给 WinForms/WPF 程序，ASP.NET Core Runtime 给 Web 程序；两者都自带
+    # 基础的 Microsoft.NETCore.App，控制台程序不需要再单独装 Microsoft.DotNet.Runtime.*。
+    - Microsoft.DotNet.DesktopRuntime.10
+    - Microsoft.DotNet.AspNetCore.10
+    - Microsoft.DotNet.DesktopRuntime.11
+    - Microsoft.DotNet.AspNetCore.11
     # 运行时与工具也走 winget，不再在构建期下载安装包：
     #   VC++ 运行时由 Microsoft 维护，版本跟随上游（14.x 覆盖 2015–2026）
     #   MSYS2 的 winget 清单就是同一个 msys2-installer（默认装到 C:\msys64）
@@ -657,7 +1159,10 @@ provision:
       # 只有可用物理内存低于这个百分比才动 RAMMap。无脑定时清 standby list 会把文件缓存
       # 一起扔掉，磁盘 IO 反而变差。
       minFreePercent: 10
-      target: 'C:\Program Files\Sysinternals\RAMMap64.exe'
+      # target 留空：配置脚本自己解析 RAMMap 的位置。winget 的 machine scope 把便携包解到
+      # C:\Program Files\WinGet\Packages\Microsoft.Sysinternals.RAMMap_<源标签>\ 并链接
+      # rammap.exe，源标签是生成出来的，硬编码路径在下一版 winget 就可能失效（实测
+      # C:\Program Files\Sysinternals\ 根本没被创建）。需要钉死某个可执行文件时再填。
 
   # 网络栈调优（首启执行，见 provision/Configure-Network.ps1）。
   # 只做有机制解释的项，不做 autotuninglevel=disabled 那类"关掉自动调节"的玄学：

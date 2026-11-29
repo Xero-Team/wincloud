@@ -122,15 +122,33 @@ if ($reclaim -and $reclaim.enabled) {
         if (-not (Test-Path -LiteralPath $workerSource)) { throw "worker script missing: $workerSource" }
         Copy-Item -LiteralPath $workerSource -Destination $workerTarget -Force
 
-        $rammap = [string]$reclaim.target
-        if (-not $rammap) { $rammap = 'C:\Program Files\Sysinternals\RAMMap64.exe' }
         $payloadRamMap = Join-Path (Join-Path $PayloadDir 'tools') 'RAMMap64.exe'
+        $target = [string]$reclaim.target
         if (Test-Path -LiteralPath $payloadRamMap) {
-            New-Item -ItemType Directory -Path (Split-Path -Parent $rammap) -Force | Out-Null
-            Copy-Item -LiteralPath $payloadRamMap -Destination $rammap -Force
-            Write-MemoryLog "RAMMap staged to $rammap"
-        } elseif (-not (Test-Path -LiteralPath $rammap)) {
-            throw "RAMMap not found: neither $payloadRamMap nor $rammap"
+            # Preset ships the binary itself: one known path, nothing to resolve.
+            if (-not $target) { $target = 'C:\Program Files\Sysinternals\RAMMap64.exe' }
+            New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+            Copy-Item -LiteralPath $payloadRamMap -Destination $target -Force
+            Write-MemoryLog "RAMMap staged to $target"
+            $rammap = $target
+        } else {
+            # winget installs RAMMap as a portable package: machine scope extracts it into
+            # C:\Program Files\WinGet\Packages\Microsoft.Sysinternals.RAMMap_<source tag>\ and links
+            # rammap.exe into WinGet\Links. The source tag is generated per source, so the
+            # directory is globbed instead of hard-coded; the link is accepted as a fallback.
+            $candidates = @()
+            if ($target) { $candidates += $target }
+            $candidates += @(
+                'C:\Program Files\Sysinternals\RAMMap64.exe'
+                Get-ChildItem -Path 'C:\Program Files\WinGet\Packages\Microsoft.Sysinternals.RAMMap_*\RAMMap64.exe' -ErrorAction SilentlyContinue |
+                    ForEach-Object { $_.FullName }
+                'C:\Program Files\WinGet\Links\rammap.exe'
+            )
+            $rammap = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+            if (-not $rammap) {
+                throw "RAMMap not found; looked in: $($candidates -join '; ')"
+            }
+            Write-MemoryLog "RAMMap: $rammap"
         }
 
         $interval = if ($reclaim.intervalMinutes) { [int]$reclaim.intervalMinutes } else { 15 }

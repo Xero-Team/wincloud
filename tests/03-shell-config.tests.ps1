@@ -111,6 +111,22 @@ $thoriumIndex = [array]::IndexOf([object[]]$winget, 'Alex313031.Thorium')
 if ($edgeIndex -gt $thoriumIndex) { throw 'WebView2 runtime should be installed before the browser' }
 Write-Host "browser: webview2 at $edgeIndex, thorium at $thoriumIndex"
 
+# ---- .NET runtimes -------------------------------------------------------------------
+# Microsoft's support policy (updated 2026-11-10) lists only .NET 10 (LTS) and .NET 11 (STS) as
+# supported; 8 and 9 ended support that day. Desktop Runtime covers WinForms/WPF, ASP.NET Core
+# Runtime covers web apps, and both carry the base runtime, so the bare Runtime packages are not
+# listed separately.
+foreach ($required in @(
+        'Microsoft.DotNet.DesktopRuntime.10', 'Microsoft.DotNet.AspNetCore.10',
+        'Microsoft.DotNet.DesktopRuntime.11', 'Microsoft.DotNet.AspNetCore.11')) {
+    if ($winget -notcontains $required) { throw "missing .NET runtime: $required" }
+}
+$outOfSupport = @($winget | Where-Object { $_ -match '^Microsoft\.DotNet\.(DesktopRuntime|AspNetCore|Runtime)\.[89]$' })
+if ($outOfSupport.Count -gt 0) {
+    throw "preset installs out-of-support .NET runtimes: $($outOfSupport -join ', ')"
+}
+Write-Host "dotnet runtimes: $(($winget | Where-Object { $_ -like 'Microsoft.DotNet.*' }) -join ', ')"
+
 # ---- which shim ----------------------------------------------------------------------
 # uutils coreutils does not implement `which`; the shell step has to provide it or the promised
 # `which git` keeps failing. Assert the shim is generated, delegates to where.exe, and is called.
