@@ -25,12 +25,12 @@ image:
     - 'Windows\Web\Wallpaper'
     - 'Windows\Web\4K'
     - 'Windows\Web\Screen'
-    # OneDrive 的安装器。它不是 appx，也没有可移除的预置包：OOBE 期间由这个 Win32 程序给
-    # 每个用户装一份。留到首启再卸载等于先装后卸，而且 OOBE 的 UserOOBEBroker 会把
-    # FileCoAuthLib64.dll 映射进进程，卸载脚本删不掉（实测 Access denied）。
-    # 在镜像里删掉这两个文件，OOBE 就没有东西可跑，OneDrive 从未被安装。
-    - 'Windows\System32\OneDriveSetup.exe'
-    - 'Windows\SysWOW64\OneDriveSetup.exe'
+    # OneDrive 的安装器（System32\OneDriveSetup.exe）不在这里删。它的 ACL 是
+    # TrustedInstaller:(F) + Administrators/SYSTEM:(RX)，挂载会话里 takeown + icacls /reset +
+    # /grant 都改不动（改完 icacls 读回来还是 RX），而且在这张挂载镜像上留下安全描述符改动之后
+    # DISM 连提交都做不了：run 46276919026 的 "Committing image" 直接报 "The request is not
+    # supported"。所以卸载全部放到首启：provision/Remove-OneDrive.ps1 先删这两个安装器再跑
+    # /uninstall，在线环境里 takeown 正常，删不掉时退到 PendingFileRenameOperations 下次启动删。
   # 纯色桌面图片。只留 Background 颜色不够：Windows 11 默认的桌面是 Spotlight，
   # 首次登录后会把 WallPaper 改成 Spotlight 的图片（实测 HKCU 被写成 DesktopSpotlight\Assets\Images）。
   # 所以构建时生成一张纯黑 PNG 放进首启 payload，新用户的 WallPaper 直接指向它。
@@ -69,7 +69,7 @@ toggles:
     # 再加上代价明确的那批（关时间同步 / IPv6 过渡 / CD-ROM 文件系统…），只在明确需要时用。
     vm-dev-max: [deekos-safe, deekos-services, privacy-deny, deekos-risky, windows-update-on]
     # 反向组合：把删掉/关掉的东西全部打开，用于对比"原版长什么样"。
-    stock-like: [keep-apps, keep-defender, keep-windows-update, keep-winre, keep-wallpapers, keep-onedrive-setup]
+    stock-like: [keep-apps, keep-defender, keep-windows-update, keep-winre, keep-wallpapers]
 
   groups:
     deekos-safe:
@@ -127,10 +127,6 @@ toggles:
         - 'path:Windows\Web\Wallpaper'
         - 'path:Windows\Web\4K'
         - 'path:Windows\Web\Screen'
-    keep-onedrive-setup:
-      disable:
-        - 'path:Windows\System32\OneDriveSetup.exe'
-        - 'path:Windows\SysWOW64\OneDriveSetup.exe'
 
 appx:
   # --- 消费级预装与推荐内容 ---

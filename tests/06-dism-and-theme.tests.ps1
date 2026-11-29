@@ -123,13 +123,24 @@ $oneDriveAppx = @(@($preset['appx']) | Where-Object {
 if ($oneDriveAppx.Count -gt 0) {
     throw 'appx section still lists OneDrive, which never matches: removal happens at first boot'
 }
-# The installers are pruned from the image itself. Uninstalling after OOBE has already run them
-# leaves a profile directory that its broker keeps open (measured: FileCoAuthLib64.dll held by
-# UserOOBEBroker, delete denied). With no setup binary in the image there is nothing to run.
+# The installers are NOT pruned from the image. On the mounted image their ACL is
+# TrustedInstaller:(F) + Administrators/SYSTEM:(RX); takeown + icacls /reset + /grant leave it at RX
+# (measured: icacls printed the unchanged ACL right after the grant) and the security-descriptor
+# change made DISM refuse to commit at all - "Committing image" died with "The request is not
+# supported" in run 46276919026. Removal therefore lives at first boot, where takeown works online
+# and the script can fall back to PendingFileRenameOperations.
 foreach ($binary in @('Windows\System32\OneDriveSetup.exe', 'Windows\SysWOW64\OneDriveSetup.exe')) {
-    if ($removePaths -notcontains $binary) { throw "removePaths missing $binary" }
+    if ($removePaths -contains $binary) {
+        throw "$binary is pruned from the image, which leaves the mount uncommittable"
+    }
 }
-Write-Host 'onedrive: installers pruned from the image, removal script as second line of defence'
+$oneDriveScript = Get-Content -LiteralPath (Join-Path $repo 'provision/Remove-OneDrive.ps1') -Raw
+foreach ($needle in @('OneDriveSetup.exe', 'takeown.exe', 'Register-PendingDelete')) {
+    if (-not $oneDriveScript.Contains($needle)) {
+        throw "first-boot removal lost $needle, so nothing deletes the installers"
+    }
+}
+Write-Host 'onedrive: installers deleted at first boot (the mounted image cannot persist the ACL change)'
 Write-Host 'onedrive: policy pinned, removal at first boot'
 
 # The shipped bytes have to be a real PNG, otherwise the desktop silently stays on the fallback.

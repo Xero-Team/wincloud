@@ -868,7 +868,15 @@ try {
     }
 
     Write-Step 'Committing image'
-    Dismount-WindowsImage -Path $mountDir -Save | Out-Null
+    # The exception text is the only record of why a commit failed, and the finally block below
+    # replaces it with the discard error (run 46276919026 reported "The request is not supported"
+    # from the discard while the commit failure itself stayed invisible).
+    try {
+        Dismount-WindowsImage -Path $mountDir -Save | Out-Null
+    } catch {
+        Write-Note "commit failed: $($_.Exception.Message)"
+        throw
+    }
     $mounted = $false
 } finally {
     if ($mounted) {
