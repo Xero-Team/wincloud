@@ -202,11 +202,11 @@ function Remove-ImagePath {
     }
 
     Invoke-Native -FilePath 'takeown.exe' -ArgumentList @('/f', $Path, '/r', '/d', 'Y') -AllowFailure | Out-Null
-    # /reset before /grant, because a deny ACE is evaluated before every allow ACE. Windows\Web only
-    # denies by omission, so granting was enough there; Windows\System32\OneDriveSetup.exe carries an
-    # explicit deny and stayed undeletable until the ACL was replaced by the parent's and granted
-    # again (CI run 46266937954 reported "still present after ownership reset" for that file).
-    Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($Path, '/reset', '/t', '/c', '/q') -AllowFailure | Out-Null
+    # No /reset here, even though it is the textbook way to drop an explicit deny ACE: replacing the
+    # ACL of a WIM-backed object leaves the mounted image in a state DISM refuses to commit. Runs
+    # 46276919026 and 46282582744 both died one second into "Committing image" with "The request is
+    # not supported", while run 46266937954 - identical except for this line - committed the same
+    # image in six minutes. Windows\Web only denies by omission, which the grant below fixes.
     # SID instead of the group name: 'Administrators' is localized on non-English images.
     Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($Path, '/grant', '*S-1-5-32-544:F', '/t', '/c', '/q') -AllowFailure | Out-Null
 
@@ -868,6 +868,16 @@ try {
     }
 
     Write-Step 'Committing image'
+    # "The request is not supported" arrives before DISM touches the WIM when the mount is already
+    # gone, so record what DISM thinks is mounted. One line here separates a lost mount from a
+    # refused commit the next time this fails.
+    $mountedNow = @(Get-WindowsImage -Mounted -ErrorAction SilentlyContinue |
+            Where-Object { $_.ImagePath -eq $wimPath })
+    if ($mountedNow.Count -gt 0) {
+        Write-Detail "mounted: $($mountedNow[0].ImagePath) at $($mountedNow[0].Path)"
+    } else {
+        Write-Note "no mounted image reports $wimPath; the mount was lost before the commit"
+    }
     # The exception text is the only record of why a commit failed, and the finally block below
     # replaces it with the discard error (run 46276919026 reported "The request is not supported"
     # from the discard while the commit failure itself stayed invisible).
