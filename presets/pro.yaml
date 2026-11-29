@@ -1237,6 +1237,21 @@ provision:
     #   MSYS2 的 winget 清单就是同一个 msys2-installer（默认装到 C:\msys64）
     - Microsoft.VCRedist.2015+.x64
     - MSYS2.MSYS2
+    # CLI 工具：yazi（TUI 文件管理器）与它的依赖。
+    # 这些工具单独成组，是因为它们不依赖桌面环境，也不改任何 shell 行为——装了就能在任意终端里用。
+    # yazi 的 MIME 检测要 file(1)：Windows 上官方唯一推荐的来源是 Git for Windows 自带的
+    # usr\bin\file.exe（能正确处理 Unicode 文件名），首启的 shell 步骤把它写进机器级
+    # YAZI_FILE_ONE；不进 PATH，因为 Git 的 usr\bin 带整套 MSYS 工具，进 PATH 会改动解析顺序。
+    # 7zip.7zip 已在上面，压缩包预览直接可用；ffmpeg 给视频缩略图，mpv 给媒体播放，
+    # lazygit 是 yazi 插件调用的外部程序。配置文件不随镜像分发：yazi 用它自己的默认配置。
+    - sxyazi.yazi
+    - sharkdp.fd
+    - BurntSushi.ripgrep.MSVC
+    - junegunn.fzf
+    - ajeetdsouza.zoxide
+    - JesseDuffield.lazygit
+    - Gyan.FFmpeg
+    - shinchiro.mpv
     # RAMMap 必须装在 machine scope：按需回收任务是 SYSTEM 跑的，user scope 的可移植包在
     # SYSTEM 上下文里没有 PATH、也不在 Program Files 下。实测 machine scope 解到
     # C:\Program Files\Sysinternals\RAMMap64.exe，正是 memory.reclaim.target 指的那个路径。

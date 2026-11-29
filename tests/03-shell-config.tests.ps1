@@ -127,6 +127,22 @@ if ($outOfSupport.Count -gt 0) {
 }
 Write-Host "dotnet runtimes: $(($winget | Where-Object { $_ -like 'Microsoft.DotNet.*' }) -join ', ')"
 
+# ---- CLI tools -----------------------------------------------------------------------
+# yazi plus the tools its Windows documentation lists for the features it shells out to. The set
+# is deliberately the "complete dependency" one: a yazi without fd/rg/fzf/zoxide still opens, but
+# the search, jump and preview actions it advertises do nothing. 7zip.7zip is already above and
+# covers archive preview, and file(1) comes from Git rather than from a package.
+$cliTools = @(
+    'sxyazi.yazi', 'sharkdp.fd', 'BurntSushi.ripgrep.MSVC', 'junegunn.fzf',
+    'ajeetdsouza.zoxide', 'JesseDuffield.lazygit', 'Gyan.FFmpeg', 'shinchiro.mpv')
+foreach ($required in $cliTools) {
+    if ($winget -notcontains $required) { throw "missing CLI tool: $required" }
+}
+foreach ($required in @('Git.Git', '7zip.7zip')) {
+    if ($winget -notcontains $required) { throw "CLI tools need $required, which is not installed" }
+}
+Write-Host "cli tools: $($cliTools -join ', ')"
+
 # ---- which shim ----------------------------------------------------------------------
 # uutils coreutils does not implement `which`; the shell step has to provide it or the promised
 # `which git` keeps failing. Assert the shim is generated, delegates to where.exe, and is called.
@@ -137,5 +153,21 @@ if ($shellScript -notmatch 'where %\*') { throw 'which shim does not delegate to
 $callMatch = [regex]::Match($shellScript, '(?m)^try \{ \$\S+ = Register-WhichShim \} catch')
 if (-not $callMatch.Success) { throw 'which shim is never called from the shell step' }
 Write-Host 'which shim: which.cmd -> where.exe, directory appended to machine PATH'
+
+# ---- yazi file(1) wiring --------------------------------------------------------------
+# yazi finds its MIME helper through YAZI_FILE_ONE, not PATH. Pointing it at Git's file.exe is what
+# yazi's Windows documentation asks for; putting Git's usr\bin on PATH instead would hand every
+# process an MSYS toolchain that shadows Windows utilities.
+if ($shellScript -notmatch 'function Set-YaziFileOne') { throw 'Configure-Shell never wires YAZI_FILE_ONE' }
+if ($shellScript -notmatch 'YAZI_FILE_ONE') { throw 'Set-YaziFileOne does not set YAZI_FILE_ONE' }
+if ($shellScript -notmatch 'Git\\usr\\bin\\file\.exe') {
+    throw 'YAZI_FILE_ONE does not point at Git for Windows file.exe'
+}
+if ($shellScript -match 'Add-MachinePathEntry[^\r\n]*usr\\bin') {
+    throw "Git's usr\bin must not be appended to the machine PATH"
+}
+if ($shellScript -notmatch 'Set-YaziFileOne \} catch') { throw 'Set-YaziFileOne is never called from the shell step' }
+if ($shellScript -notmatch 'Test-YaziRequested') { throw 'the yazi step is not gated on yazi being installed' }
+Write-Host "yazi: YAZI_FILE_ONE -> Git usr\bin\file.exe, no PATH change"
 
 Write-Host "`nALL SHELL CHECKS PASSED"

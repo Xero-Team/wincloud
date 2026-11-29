@@ -411,6 +411,51 @@ function Set-GitSystemDefaults {
     return $git
 }
 
+function Test-YaziRequested {
+    param($Config)
+
+    # The yazi step only makes sense when the build actually installs yazi; the winget list is the
+    # switch for that, so it is read here instead of duplicating a second toggle.
+    foreach ($entry in @($Config.winget | Where-Object { $_ })) {
+        $id = if ($entry -is [string]) { [string]$entry } else { [string]$entry.id }
+        if ($id -eq 'sxyazi.yazi') { return $true }
+    }
+    return $false
+}
+
+function Set-YaziFileOne {
+    # yazi detects MIME types by running file(1). Its Windows documentation accepts exactly one
+    # source: the file.exe that ships with Git for Windows, because it handles Unicode file names
+    # and supports the arguments yazi passes. YAZI_FILE_ONE names that executable.
+    #
+    # It is a variable rather than a PATH entry on purpose: Git's usr\bin carries a full MSYS
+    # toolchain, and appending it to the machine PATH would change which executable an unqualified
+    # command resolves to for every process on the box.
+    $fileOne = Resolve-Executable -Name 'file.exe' -Candidates @('C:\Program Files\Git\usr\bin\file.exe')
+    if (-not $fileOne) {
+        throw 'file.exe not found; yazi needs the copy that ships with Git for Windows'
+    }
+
+    $current = [Environment]::GetEnvironmentVariable('YAZI_FILE_ONE', 'Machine')
+    if ($current -ne $fileOne) {
+        [Environment]::SetEnvironmentVariable('YAZI_FILE_ONE', $fileOne, 'Machine')
+        Write-ConfigLog "YAZI_FILE_ONE set: $fileOne"
+    } else {
+        Write-ConfigLog "YAZI_FILE_ONE already set: $current"
+    }
+    $env:YAZI_FILE_ONE = $fileOne
+
+    # Write and readback are two different facts; the variable is only useful if it is the second.
+    $readBack = [Environment]::GetEnvironmentVariable('YAZI_FILE_ONE', 'Machine')
+    if ($readBack -ne $fileOne) { throw "YAZI_FILE_ONE read back as '$readBack'" }
+
+    # file.exe loads libmagic next to itself, so a wrong (or half-moved) copy can exist and still
+    # refuse to run. One probe settles it, the same way the coreutils step probes --version.
+    $probe = & $fileOne --version 2>&1 | Select-Object -First 1
+    Write-ConfigLog "file(1) probe: $probe"
+    return $fileOne
+}
+
 # ---- main ---------------------------------------------------------------------------
 if (-not (Test-Path -LiteralPath $ConfigPath)) {
     Write-ConfigLog "config not found: $ConfigPath"
@@ -506,6 +551,14 @@ if ($shell.git) {
     try { $null = Set-GitSystemDefaults -ShellConfig $shell } catch {
         Write-ConfigLog "git setup failed: $($_.Exception.Message)"
         [void]$failures.Add('git')
+    }
+}
+
+# After git: the file(1) yazi is pointed at lives inside the Git install.
+if (Test-YaziRequested -Config $config) {
+    try { $null = Set-YaziFileOne } catch {
+        Write-ConfigLog "yazi file(1) setup failed: $($_.Exception.Message)"
+        [void]$failures.Add('yazi:file-one')
     }
 }
 

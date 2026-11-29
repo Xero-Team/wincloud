@@ -277,6 +277,36 @@ uutils 的实现同样没有，所以装完 coreutils 后 `which git` 依然报"
 `face` 的值必须是 TTF `name` 表里的 family 字段。这个仓库里的 `Maple Mono NF` 是从
 `MapleMono-NF-Regular.ttf` 的 name 表实际读出来的，不是猜的——写错一个字符 Terminal 就会静默回退到默认字体。
 
+### CLI 工具与 yazi（`provision.winget` + `Configure-Shell.ps1`）
+
+参考 [msew11/My-Win](https://github.com/msew11/My-Win) 的终端部分，只取命令行工具那一层：
+yazi（TUI 文件管理器）与它文档里列的依赖。**窗口管理器（GlazeWM）与状态栏（YASB）不装**——
+那两样会替换桌面的交互方式，而本项目的产物是"装好就能用的虚拟机"，不是一套个人窗口布局。
+
+| 包 | 作用 |
+| --- | --- |
+| `sxyazi.yazi` | 文件管理器本体，含 `ya` 命令行 |
+| `sharkdp.fd` / `BurntSushi.ripgrep.MSVC` | 按文件名 / 按内容搜索 |
+| `junegunn.fzf` / `ajeetdsouza.zoxide` | 子目录跳转与历史目录跳转 |
+| `JesseDuffield.lazygit` | yazi 的 lazygit 集成调用的外部程序 |
+| `Gyan.FFmpeg` / `shinchiro.mpv` | 视频缩略图 / 媒体播放 |
+
+**`file(1)` 是唯一需要单独接线的东西。** yazi 靠它判断 MIME 类型（Multipurpose Internet Mail
+Extensions），而 yazi 的 Windows 文档只推荐一个来源：Git for Windows 自带的
+`C:\Program Files\Git\usr\bin\file.exe`（能正确处理 Unicode 文件名）。首启的 shell 步骤把这个路径
+写进**机器级 `YAZI_FILE_ONE`**，写后回读、再跑一次 `--version`——因为 `file.exe` 依赖同目录的
+libmagic，路径对但文件搬错了照样起不来。
+
+**刻意不把 Git 的 `usr\bin` 加进 PATH。** 那个目录带整套 MSYS 工具链，加进去会改变每个进程里
+无限定名命令的解析顺序；`YAZI_FILE_ONE` 是 yazi 官方给这个问题的入口，影响面只有一个程序。
+测试里有一条断言专门防止顺手改成 PATH。
+
+字体沿用已有的 `Maple Mono NF`（本身就是 Nerd Font），所以 yazi 与 oh-my-posh 的图标字形直接可用，
+不新增字体。`7zip.7zip` 也早就在清单里，压缩包预览不需要额外处理。
+
+**yazi 的配置文件不随镜像分发**：用它的默认配置。参考仓库那套 theme/keymap/插件是实现个人观的
+东西，且配置格式随 yazi 版本变化——镜像里放一份就等于长期维护它。
+
 ### PowerToys（`provision/Configure-PowerToys.ps1`）
 
 走 PowerToys 官方自带的 **DSC 接口**（`PowerToys.DSC.exe set --resource 'settings' --module <模块>`），
@@ -625,7 +655,7 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 | `00-syntax` | 解析所有 `.ps1`/`.psm1` 与 YAML；preset 段完整性；workflow 与 `FirstBoot` 引用的脚本是否真的存在 |
 | `01-preset-parsing` | preset 各段能否被构建脚本正确取出、Appx 规则匹配语义、注册表 hive 分组 |
 | `02-payload-staging` | 载荷条目结构、文件名推导、`offline` 必须为空（安装走 winget）、winget 覆盖 VC++/MSYS2/RAMMap/DeskBox 与这两项的 `scope: machine` |
-| `03-shell-config` | JSONC 剥离器（Terminal 的 settings.json 带注释）、git 键名带点的取值、winget 顺序（字符串与对象两种条目） |
+| `03-shell-config` | JSONC 剥离器（Terminal 的 settings.json 带注释）、git 键名带点的取值、winget 顺序（字符串与对象两种条目）、CLI 工具集与 yazi 的 `YAZI_FILE_ONE` 接线（且不改 PATH） |
 | `04-fonts-and-access` | 字体字重选择、family 名、SSH/防火墙/sudo 配置、Edge 与 OneDrive 卸载顺序在 access 之前 |
 | `05-powertoys-and-memory` | PowerToys 开关分配与 DSC 载荷、分页文件公式在 4–64 GB 各档、RAMMap 的 machine scope 与阈值守卫 |
 | `06-dism-and-theme` | `image:` 段三个开关、三条 removePaths、空 REG_SZ 守卫、`prune < optimize < commit` 顺序 |
