@@ -74,8 +74,15 @@ $bootOptimize = 'not-run'
 $solidBlackPng = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR42mNgQAYAAA4AATo1BFYAAAAASUVORK5CYII='
 
 function Add-Result {
-    param($List, [string]$Rule, [string]$Status, [string]$Detail = '')
-    [void]$List.Add([pscustomobject]@{ rule = $Rule; status = $Status; detail = $Detail })
+    param($List, [string]$Rule, [string]$Status, [string]$Detail = '', [hashtable]$Metadata)
+    # rule/status/detail are what every consumer reads. Anything else a rule declares about itself
+    # (risk, gain, cost) rides along so report/service.json and the release manifest can state the
+    # tradeoff next to the change instead of it living only in a preset comment.
+    $record = [ordered]@{ rule = $Rule; status = $Status; detail = $Detail }
+    if ($Metadata) {
+        foreach ($key in $Metadata.Keys) { $record[$key] = $Metadata[$key] }
+    }
+    [void]$List.Add([pscustomobject]$record)
 }
 
 function Get-Section {
@@ -711,9 +718,16 @@ try {
             Invoke-Native -FilePath 'reg.exe' -ArgumentList @('load', "HKLM\$hiveKey", $hiveFile) | Out-Null
             try {
                 foreach ($entry in $group.Group) {
+                    # Built before the switch check so a rule that is switched off still reports the
+                    # cost it would have carried. A reader asking "why is this off" gets the answer
+                    # from the same record either way.
+                    $metadata = @{}
+                    foreach ($field in @('risk', 'gain', 'cost')) {
+                        if (Test-Key -Object $entry -Key $field) { $metadata[$field] = [string]$entry[$field] }
+                    }
                     if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'registry' -Item $entry)) {
                         $skippedLabel = "$hiveName\$([string]$entry['key'])" + $(if (Test-Key -Object $entry -Key 'name') { "\$($entry['name'])" } else { '' })
-                        Add-Result $registryResults $skippedLabel 'skipped' "switched off by $(Get-ToggleDecision -Resolution $toggles -Section 'registry' -Item $entry)"
+                        Add-Result $registryResults $skippedLabel 'skipped' "switched off by $(Get-ToggleDecision -Resolution $toggles -Section 'registry' -Item $entry)" -Metadata $metadata
                         Write-Detail "skipped (switch off): $skippedLabel"
                         continue
                     }
@@ -730,7 +744,7 @@ try {
                     $run = Invoke-Native -FilePath 'reg.exe' -ArgumentList $arguments -AllowFailure
                     $label = "$hiveName\$key" + $(if (Test-Key -Object $entry -Key 'name') { "\$($entry['name'])" } else { '' })
                     if ($run.ExitCode -ne 0) {
-                        Add-Result $registryResults $label 'failed' ($run.Output -join ' ')
+                        Add-Result $registryResults $label 'failed' ($run.Output -join ' ') -Metadata $metadata
                         Write-Note "failed: $label"
                     } else {
                         # A zero exit code only means reg.exe accepted the write. Read the value
@@ -738,18 +752,18 @@ try {
                         $valueName = if (Test-Key -Object $entry -Key 'name') { [string]$entry['name'] } else { '' }
                         $readback = Get-RegistryReadback -KeyPath "HKLM\$hiveKey\$key" -ValueName $valueName
                         if (-not $readback) {
-                            Add-Result $registryResults $label 'unverified' "written but not found on readback ($regType=$value)"
+                            Add-Result $registryResults $label 'unverified' "written but not found on readback ($regType=$value)" -Metadata $metadata
                             Write-Note "unverified (missing on readback): $label"
                         } else {
                             $verdict = Compare-RegistryData -RegType $regType -Expected $value -Actual $readback.data
                             if ($readback.type -ne $regType) {
-                                Add-Result $registryResults $label 'unverified' "type is $($readback.type), expected $regType"
+                                Add-Result $registryResults $label 'unverified' "type is $($readback.type), expected $regType" -Metadata $metadata
                                 Write-Note "unverified (type mismatch): $label"
                             } elseif (-not $verdict.ok) {
-                                Add-Result $registryResults $label 'unverified' $verdict.detail
+                                Add-Result $registryResults $label 'unverified' $verdict.detail -Metadata $metadata
                                 Write-Note "unverified (value mismatch): $label - $($verdict.detail)"
                             } else {
-                                Add-Result $registryResults $label 'set' "$regType=$value"
+                                Add-Result $registryResults $label 'set' "$regType=$value" -Metadata $metadata
                                 Write-Detail "set: $label = $value"
                             }
                         }

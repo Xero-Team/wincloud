@@ -117,6 +117,64 @@ if (Test-ToggleEnabled -Resolution $stockResolved -Section 'commands' -Item $win
 }
 Write-Host 'stock-like restores Store, Defender and WinRE'
 
+# ---- risk is a first-class attribute ------------------------------------------------
+# `risk:` exists so a group can be written as "everything that carries a real cost" instead of a
+# hand-maintained id list. The two must select the same set, otherwise the group and the rules have
+# quietly drifted apart.
+$riskyRules = @($resolved.items | Where-Object { $_.risk -eq 'risky' })
+$riskyById = @($resolved.items | Where-Object { $_.id -like 'drisk-*' })
+Write-Host "risk: risky=$($riskyRules.Count) drisk-ids=$($riskyById.Count)"
+if ($riskyRules.Count -eq 0) { throw 'no rule declares risk: risky' }
+if ($riskyRules.Count -ne $riskyById.Count) {
+    throw "risk:risky selects $($riskyRules.Count) rules but $($riskyById.Count) carry a drisk- id"
+}
+foreach ($item in $riskyById) {
+    if ($item.risk -ne 'risky') { throw "$($item.id) is in the risky id range but does not declare risk: risky" }
+}
+# A rule with a real cost must default to off; "opt-in" and "on by default" cannot both be true.
+foreach ($item in $riskyRules) {
+    if (-not $item.explicit -or $item.enabled) {
+        throw "$($item.selector) declares risk: risky but is not explicitly enabled:false"
+    }
+}
+# The group is now expressed by risk, so vm-dev-max reaching every risky rule proves the selector
+# works in the direction the build actually uses.
+foreach ($item in $riskyRules) {
+    if (-not (Test-ToggleEnabled -Resolution $maxResolved -Section $item.section -Item $item.rule)) {
+        throw "vm-dev-max does not enable $($item.selector) through the risk:risky group"
+    }
+}
+$riskMatches = @(Get-ToggleMatches -Items $resolved.items -Selector 'risk:risky')
+if ($riskMatches.Count -ne $riskyRules.Count) { throw 'the risk:risky selector does not match the declared rules' }
+# 'risk: safe' must not silently mean 'risk: safe-ish': the family is exact-matched, not globbed.
+$badLevel = $false
+try { [void](Get-ToggleMatches -Items $resolved.items -Selector 'risk:rsky') } catch { $badLevel = $true }
+if (-not $badLevel) { throw 'an unknown risk selector level was accepted' }
+Write-Host "risk: $($riskMatches.Count) opt-in rules selected by risk:risky, unknown levels rejected"
+
+# A typo in a rule's own risk would leave it outside every risk-based group with no error at all,
+# which is the same silent failure the selector check exists to prevent.
+$badRule = @{ registry = @(@{ hive = 'system'; key = 'X'; name = 'Y'; type = 'dword'; value = 1; risk = 'rsky' }) }
+$caught = $false
+try { [void](New-ToggleResolution -Preset $badRule) } catch { $caught = $true }
+if (-not $caught) { throw "a rule declaring an unknown risk level was accepted" }
+Write-Host 'risk: an unknown level on a rule is rejected'
+
+# ---- gain / cost travel with the rule ------------------------------------------------
+# The preset's comments say what each risky change costs. These fields are the same statement in a
+# form the report and the release manifest can carry, so every risky rule has to have both.
+foreach ($item in $riskyRules) {
+    if (-not $item.gain) { throw "$($item.selector) declares risk: risky but no gain" }
+    if (-not $item.cost) { throw "$($item.selector) declares risk: risky but no cost" }
+}
+$report = @(Get-ToggleReport -Resolution $resolved)
+$reportRisky = @($report | Where-Object { $_.risk -eq 'risky' })
+if ($reportRisky.Count -ne $riskyRules.Count) { throw 'the switch report drops the risk attribute' }
+foreach ($row in $reportRisky) {
+    if (-not $row.cost -or -not $row.gain) { throw "the switch report drops gain/cost for $($row.switch)" }
+}
+Write-Host "report: $($reportRisky.Count) risky rows carry risk, gain and cost"
+
 # A misspelled switch must fail the build rather than do nothing.
 $typo = @{} + $preset
 $typo['toggles'] = @{ active = @(); disable = @('registry:system/Nope\Missing\Value') }

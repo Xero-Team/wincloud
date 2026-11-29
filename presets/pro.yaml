@@ -83,7 +83,8 @@ toggles:
       # 等有了写入口再用 profile 显式打开。
       disable: ['id:dsvc-trkwks-off']
     deekos-risky:
-      enable: ['id:drisk-*']
+      # 按风险等级选，不按 id 前缀选：写上 risk: risky 的规则自动进组，漏改组合的机会就没有了。
+      enable: ['risk:risky']
 
     # 默认保留 Windows Update：目标机自己收补丁，首启也要靠 WU 在线补装语言包（镜像里没有 FoD）。
     # 只关"禁用更新"这五项，NoAutoRebootWithLoggedOnUsers（有人登录时不强制重启）不受影响。
@@ -961,9 +962,17 @@ registry:
   # DeekOS 这批也关了，但每一条都有真实的功能损失，所以默认不打开：
   # 只有 toggles.profiles.vm-dev-max 或 toggles.enable 里显式选中才会生效。
   #
+  # 每条带 `risk: risky`，deekos-risky 组用 `risk:risky` 选中它们，而不是逐条列 id：加第 11 条
+  # 时只要写上 risk 就自动进组，不会出现"规则加了、组合忘了改"的漏项。
+  # `gain` / `cost` 是注释的结构化版本，会进 report/service.json 与 Release 里的 manifest.json，
+  # 让产物自己带着"改了什么、失去什么"，而不是把代价留在仓库里。
+  #
   # 时间同步：关掉后系统时钟靠 RTC 漂移，TLS 校验、git 提交、winget 清单都会受影响
   - id: drisk-w32time-off
     enabled: false
+    risk: risky
+    gain: 少一个常驻服务与周期性校时请求
+    cost: 系统时钟靠 RTC 漂移，TLS 校验 / git 提交 / winget 清单的时间戳都会受影响
     hive: system
     key: 'ControlSet001\Services\W32Time'
     name: Start
@@ -972,6 +981,9 @@ registry:
   # SENS：一部分程序靠它拿登录/网络状态变化通知
   - id: drisk-sens-off
     enabled: false
+    risk: risky
+    gain: 少一个常驻服务
+    cost: 靠 SENS 拿登录/网络状态变化的程序收不到通知
     hive: system
     key: 'ControlSet001\Services\SENS'
     name: Start
@@ -980,6 +992,9 @@ registry:
   # iphlpsvc：IPv6 过渡（Teredo/ISATAP/6to4）与部分 VPN 依赖它
   - id: drisk-iphlpsvc-off
     enabled: false
+    risk: risky
+    gain: 少一个常驻服务与过渡隧道
+    cost: IPv6 过渡（Teredo/ISATAP/6to4）与部分 VPN 失效
     hive: system
     key: 'ControlSet001\Services\iphlpsvc'
     name: Start
@@ -988,6 +1003,9 @@ registry:
   # CDFS/UDFS：关掉后资源管理器挂载 ISO/光盘会失败（本项目在虚拟机里经常挂 ISO）
   - id: drisk-cdfs-off
     enabled: false
+    risk: risky
+    gain: 少加载一个文件系统驱动
+    cost: 资源管理器挂载 ISO/光盘失败——本项目在虚拟机里经常挂 ISO
     hive: system
     key: 'ControlSet001\Services\cdfs'
     name: Start
@@ -995,6 +1013,9 @@ registry:
     value: 4
   - id: drisk-udfs-off
     enabled: false
+    risk: risky
+    gain: 少加载一个文件系统驱动
+    cost: UDF 介质（DVD/蓝光/部分 ISO）挂载失败
     hive: system
     key: 'ControlSet001\Services\udfs'
     name: Start
@@ -1003,6 +1024,9 @@ registry:
   # ws2ifsl：老的分层服务提供者（LSP）程序加载失败
   - id: drisk-ws2ifsl-off
     enabled: false
+    risk: risky
+    gain: 少一个可被第三方注入的网络接口层
+    cost: 老的分层服务提供者（LSP）程序加载失败
     hive: system
     key: 'ControlSet001\Services\ws2ifsl'
     name: Start
@@ -1011,6 +1035,9 @@ registry:
   # 诊断策略服务：网络诊断、Get-NetConnectionProfile 一类 cmdlet 会挂起或报错
   - id: drisk-dps-off
     enabled: false
+    risk: risky
+    gain: 少一个常驻服务与后台诊断采集
+    cost: 网络诊断与 Get-NetConnectionProfile 一类 cmdlet 会挂起或报错
     hive: system
     key: 'ControlSet001\Services\DPS'
     name: Start
@@ -1019,6 +1046,9 @@ registry:
   # 诊断策略宿主（性能计数器、部分诊断工具）
   - id: drisk-wdi-host-off
     enabled: false
+    risk: risky
+    gain: 少一个常驻诊断宿主进程
+    cost: 性能计数器与部分诊断工具取不到数据
     hive: system
     key: 'ControlSet001\Services\WdiServiceHost'
     name: Start
@@ -1026,6 +1056,9 @@ registry:
     value: 4
   - id: drisk-wdi-system-off
     enabled: false
+    risk: risky
+    gain: 少一个常驻诊断宿主进程
+    cost: 系统级诊断信息采集失效
     hive: system
     key: 'ControlSet001\Services\WdiSystemHost'
     name: Start

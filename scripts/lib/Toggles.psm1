@@ -21,6 +21,12 @@
     A rule that also declares `id: xyz` can be named as `id:xyz`, which survives a rename of the
     underlying registry value or package.
 
+    `risk:<safe|balanced|risky>` is the one selector family that is not derived from a rule's
+    identity: it names every rule that declares that risk, so a group can be written as "everything
+    with a real cost" instead of a hand-maintained id list that drifts away from the rules it
+    describes. The risk a rule declares is validated, because a typo would otherwise leave the rule
+    outside every risk-based group with no error at all.
+
     Precedence, lowest first: the rule's own `enabled`, then each active profile's groups in the
     order they are listed, then `toggles.enable`, then `toggles.disable`. Within one profile the
     later group wins, so a profile can enable a range and then carve an exception out of it.
@@ -29,6 +35,12 @@
     the same failure mode this repository rejects for preset rules: it looks configured and is not.
 #>
 Set-StrictMode -Version Latest
+
+# The levels mean what they say about the target machine, not about how scary the name looks:
+# `safe` is "no user-visible loss", `balanced` is "a feature stops working", `risky` is "something
+# a person depends on stops working". A rule with no `risk:` is simply unclassified, and is
+# deliberately not matched by any `risk:` selector.
+$script:ToggleRiskLevels = @('safe', 'balanced', 'risky')
 
 function Test-ToggleProperty {
     param(
@@ -104,12 +116,23 @@ function Get-ToggleItems {
         $id = if (Test-ToggleProperty $Rule 'id') { [string]$Rule['id'] } else { '' }
         $enabled = $true
         if (Test-ToggleProperty $Rule 'enabled') { $enabled = [bool]$Rule['enabled'] }
+        $risk = ''
+        if (Test-ToggleProperty $Rule 'risk') { $risk = ([string]$Rule['risk']).ToLowerInvariant() }
+        if ($risk -and ($script:ToggleRiskLevels -notcontains $risk)) {
+            throw "rule '$selector' declares risk '$risk'; expected one of: $($script:ToggleRiskLevels -join ', ')"
+        }
         [void]$items.Add([pscustomobject]@{
             section  = $Section
             selector = $selector
             id       = $id
             enabled  = $enabled
             explicit = (Test-ToggleProperty $Rule 'enabled')
+            risk     = $risk
+            # gain/cost are the structured form of what the preset otherwise only says in a comment.
+            # They travel into report/service.json and manifest.json so the shipped artefact carries
+            # the tradeoff next to the change instead of leaving it in the repository.
+            gain     = if (Test-ToggleProperty $Rule 'gain') { [string]$Rule['gain'] } else { '' }
+            cost     = if (Test-ToggleProperty $Rule 'cost') { [string]$Rule['cost'] } else { '' }
             reason   = if (Test-ToggleProperty $Rule 'reason') { [string]$Rule['reason'] } else { '' }
             rule     = $Rule
         })
@@ -151,6 +174,15 @@ function Get-ToggleMatches {
         [Parameter(Mandatory)][AllowEmptyCollection()]$Items,
         [Parameter(Mandatory)][string]$Selector
     )
+    # `risk:` names a set rather than one rule, so it is exact-matched against the declared level
+    # instead of being globbed: `risk:risky` must never quietly also mean `risk:risky-ish`.
+    if ($Selector.StartsWith('risk:', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $wanted = $Selector.Substring(5).ToLowerInvariant()
+        if ($script:ToggleRiskLevels -notcontains $wanted) {
+            throw "risk selector '$Selector' names an unknown level; expected one of: $($script:ToggleRiskLevels -join ', ')"
+        }
+        return @($Items | Where-Object { $_.risk -eq $wanted })
+    }
     return @($Items | Where-Object {
             ($_.selector -like $Selector) -or ($_.id -and (('id:' + $_.id) -like $Selector))
         })
@@ -290,6 +322,9 @@ function Get-ToggleReport {
                 section  = $_.section
                 enabled  = [bool]$Resolution.state[$_.selector]
                 decidedBy = [string]$Resolution.decidedBy[$_.selector]
+                risk     = if ($_.risk) { $_.risk } else { $null }
+                gain     = if ($_.gain) { $_.gain } else { $null }
+                cost     = if ($_.cost) { $_.cost } else { $null }
                 reason   = if ($_.reason) { $_.reason } else { $null }
             }
         })

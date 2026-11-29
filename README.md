@@ -109,6 +109,7 @@ toggles:
     stock-like: [keep-apps, keep-defender, keep-winre, keep-wallpapers]
   groups:
     deekos-services: { enable: ['id:dsvc-*'] }
+    deekos-risky:    { enable: ['risk:risky'] }
     keep-winre:      { disable: ['command:*reagentc*'] }
   disable: ['appx:Microsoft.WindowsStore']   # 最后一道单项覆盖
 ```
@@ -116,6 +117,19 @@ toggles:
 开关名有四种写法，规则本身不用改：`id:xyz`（规则自带 `id`）、`appx:<DisplayName 或通配>`、
 `registry:<hive>/<key>\<值名>`、`path:` / `feature:` / `capability:` / `winget:` / `command:` / `offline:`。
 通配符可用，`deekos-safe` 这类组合就是靠 `id:ds-*` 一次打开一批。
+
+**`risk:<safe|balanced|risky>` 是唯一不来自规则身份的开关族**：它选中所有声明了该风险等级的规则，
+所以"代价明确的那批"可以写成一行 `risk:risky`，而不是一份手工维护、会跟规则本身脱节的 id 清单。
+写第 11 条高风险规则时只要写上 `risk: risky` 就自动进组。等级只有三档，含义指目标机的损失程度：
+`safe` 没有用户可见损失，`balanced` 某个功能会停，`risky` 有人依赖的东西会停。
+
+等级写错也会让构建失败。一个拼成 `risk: rsky` 的规则不进任何按风险选中的组，而且不会有任何
+报错——和写错开关是同一种静默失败，所以规则上的 `risk:` 值和选择器里的等级都做白名单校验。
+
+**规则可以带 `gain:` / `cost:` 两个字段。** 它们是把 preset 注释里那句"得到什么、失去什么"写成
+结构化形式，随 `report/service.json` 与 Release 里的 `manifest.json` 一起走，产物自己带着代价，
+而不是把代价留在仓库里。`07-verify` 会把带 `cost` 的规则汇成 `report.md` 的
+「Changes with a stated cost」一张表，`status` 一列同时说明这条规则这次是生效了还是被开关关掉。
 
 优先级从低到高：规则自己的 `enabled` → 各套餐里的组合（后写的覆盖先写的）→ `toggles.enable` →
 `toggles.disable`。所以"默认关、由套餐打开""默认开、由套餐关掉"两种写法都成立，
@@ -561,7 +575,7 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 | `05-powertoys-and-memory` | PowerToys 开关分配与 DSC 载荷、分页文件公式在 4–64 GB 各档、RAMMap 的 machine scope 与阈值守卫 |
 | `06-dism-and-theme` | `image:` 段三个开关、三条 removePaths、空 REG_SZ 守卫、`prune < optimize < commit` 顺序 |
 | `07-hardening` | Defender/WU 的 14+6 条注册表项、防火墙未被误关、TCP 调优键与拒绝项、`Configure-Network` 的网络顺序、注册表回读解析与比对的真实行为 |
-| `08-toggles-and-languages` | 每条规则都是开关、组合与套餐的门控方向（含 `stock-like` 反向）、写错的开关会被拒绝、重名开关会被拒绝、语言段的 locale/能力模式、物理机 ISO 的不带应答文件与应答文件复位 |
+| `08-toggles-and-languages` | 每条规则都是开关、组合与套餐的门控方向（含 `stock-like` 反向）、`risk:risky` 与 `drisk-*` 选中同一批规则、风险等级写错会被拒绝、`gain`/`cost` 直达开关报告、写错的开关会被拒绝、重名开关会被拒绝、语言段的 locale/能力模式、物理机 ISO 的不带应答文件与应答文件复位 |
 
 `WINCLOUD_TEST_CACHE` 指向存有 `maple-nf.zip` 的目录时，会把 preset 里钉住的哈希与实际发布的资产比对；
 不给就跳过那一条，不会误报失败。

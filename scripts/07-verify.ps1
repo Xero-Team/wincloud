@@ -403,6 +403,22 @@ if ($regUnverified.Count -gt 0) {
     [void]$report.Add('Unverified (written, but the readback did not match):')
     foreach ($entry in $regUnverified) { [void]$report.Add("- ``$($entry.rule)`` — $($entry.detail)") }
 }
+
+# The structured half of the preset's comments. A rule only appears here when it declares a cost,
+# so the table is exactly the list of changes a reader should be able to justify afterwards.
+$statedCost = @($service.registry | Where-Object { $_.PSObject.Properties['cost'] -and $_.cost })
+if ($statedCost.Count -gt 0) {
+    [void]$report.Add('')
+    [void]$report.Add('## Changes with a stated cost')
+    [void]$report.Add('')
+    [void]$report.Add('| rule | status | gained | lost |')
+    [void]$report.Add('| --- | --- | --- | --- |')
+    foreach ($entry in $statedCost) {
+        $gain = if ($entry.PSObject.Properties['gain'] -and $entry.gain) { $entry.gain } else { '' }
+        [void]$report.Add("| ``$($entry.rule)`` | $($entry.status) | $gain | $($entry.cost) |")
+    }
+}
+
 [void]$report.Add('')
 [void]$report.Add('## Verification')
 [void]$report.Add('')
