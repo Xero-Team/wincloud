@@ -533,8 +533,12 @@ try {
     # `default` is System32\config\DEFAULT (HKEY_USERS\.DEFAULT, used by service accounts);
     # `user` is the new-user profile template. Per-user settings belong in `user`: writing them
     # to `default` succeeds and reads back clean, but no interactive user ever loads that hive.
+    # Values are paths under the mounted volume, not under config\ - the profile template lives at
+    # the root of the volume and reg.exe needs the full path to load it.
     $hiveFiles = @{
-        software = 'SOFTWARE'; system = 'SYSTEM'; default = 'DEFAULT'
+        software = 'Windows\System32\config\SOFTWARE'
+        system   = 'Windows\System32\config\SYSTEM'
+        default  = 'Windows\System32\config\DEFAULT'
         user     = 'Users\Default\NTUSER.DAT'
     }
     $registryRules = Get-Section $preset 'registry'
@@ -545,7 +549,7 @@ try {
                 throw "Unsupported hive '$hiveName' in preset, expected one of: $($hiveFiles.Keys -join ', ')"
             }
             $hiveKey = 'WCB_' + $hiveName.ToUpperInvariant()
-            $hiveFile = Join-Path $mountDir "Windows\System32\config\$($hiveFiles[$hiveName])"
+            $hiveFile = Join-Path $mountDir $hiveFiles[$hiveName]
             Assert-Path -Path $hiveFile -Label "hive file ($hiveName)"
 
             Invoke-Native -FilePath 'reg.exe' -ArgumentList @('load', "HKLM\$hiveKey", $hiveFile) | Out-Null

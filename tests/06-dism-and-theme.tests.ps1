@@ -52,6 +52,15 @@ $service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.p
 if ($service -notmatch "user\s*=\s*'Users\\Default\\NTUSER\.DAT'") {
     throw '04 does not map hive user to Users\Default\NTUSER.DAT'
 }
+# The map holds paths under the mounted volume and the join must use them verbatim. Prefixing
+# System32\config to everything produced ...\mount\Windows\System32\config\Users\Default\NTUSER.DAT,
+# which is where the tenth build failed: the profile template is not below config\.
+if ($service -notmatch 'Join-Path \$mountDir \$hiveFiles\[') {
+    throw '04 builds the hive path from something other than the mount-relative map'
+}
+if ($service -match 'Join-Path \$mountDir "Windows\\System32\\config') {
+    throw '04 still prefixes System32\config, which breaks the user hive path'
+}
 foreach ($entry in $registry) {
     $hive = [string]$entry['hive']
     if (@('software', 'system', 'default', 'user') -notcontains $hive) { throw "unknown hive '$hive'" }
