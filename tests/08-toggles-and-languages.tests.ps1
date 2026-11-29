@@ -361,6 +361,11 @@ if ($workflow -notmatch '(?s)Publish release.*foreach \(\$iso in \$isos\)') {
 if ($workflow -notmatch '(?s)Expand media.*Reclaim source ISO.*source\\windows\.iso') {
     throw 'the workflow does not delete the source ISO after expanding it, and the commit needs the room'
 }
+# run 46306775323 死在 choco 的 504 上，不是包的问题而是 feed 超时；ADK 步骤必须能重试，
+# 并且在装完之后当场确认 oscdimg，别拖到一小时后的打包阶段才报。
+if ($workflow -notmatch '(?s)Install ADK deployment tools.*for \(\$attempt = 1; \$attempt -le 3.*oscdimg\.exe is missing') {
+    throw 'the ADK step does not retry the choco feed and confirm oscdimg'
+}
 Write-Host 'workflow: fetches the FOD ISO, packs both ISOs, reclaims the source ISO, publishes both'
 
 Write-Host "`nALL TOGGLE AND LANGUAGE CHECKS PASSED"

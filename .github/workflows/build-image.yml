@@ -88,9 +88,27 @@ jobs:
           ./scripts/00-preflight.ps1 -BuildRoot $env:BUILD_ROOT
 
       # oscdimg 只随 ADK Deployment Tools 分发，Windows SDK 里没有。
+      # community.chocolatey.org 偶尔对 V2 feed 返回 504，run 46306775323 就是这样在开跑四分钟后
+      # 死掉的：包本身没坏，只是元数据请求超时。重试三次再判失败，装完立刻确认 oscdimg 落地，
+      # 免得等到打包阶段（一小时之后）才发现工具没装上。
       - name: Install ADK deployment tools
         shell: pwsh
-        run: choco install windows-adk-deploy -y --no-progress
+        run: |
+          $installed = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            choco install windows-adk-deploy -y --no-progress
+            if ($LASTEXITCODE -eq 0) {
+              $installed = $true
+              break
+            }
+            Write-Host "choco attempt $attempt failed (exit $LASTEXITCODE)"
+            if ($attempt -lt 3) { Start-Sleep -Seconds 30 }
+          }
+          if (-not $installed) { throw 'choco install windows-adk-deploy failed after 3 attempts' }
+          $oscdimg = Get-ChildItem -LiteralPath 'C:\Program Files (x86)\Windows Kits' -Recurse -Filter 'oscdimg.exe' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $oscdimg) { throw 'oscdimg.exe is missing, the ADK deployment tools did not install' }
+          Write-Host "oscdimg: $($oscdimg.FullName)"
 
       - name: Resolve and download source ISO
         shell: pwsh
