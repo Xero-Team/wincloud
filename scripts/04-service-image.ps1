@@ -450,6 +450,24 @@ foreach ($rule in $fontRules) {
     Write-Detail "font ready: $fontName ($($copied.Count) files, face '$face')"
 }
 
+# Only the user-hive rules are repeated at first logon. The offline pass writes them into the
+# new-user profile template, but the theme Windows applies on the first logon overwrites several of
+# them (AppsUseLightTheme, SystemUsesLightTheme, WallPaper), so first boot re-applies the same rules
+# to the live HKCU. Machine hives need no second pass: nothing rewrites them while the machine boots
+# into the desktop.
+#
+# Collected with foreach rather than a pipeline: Get-Section returns the whole section as one object
+# (the leading comma in its return), so `Get-Section ... | Where-Object` hands the filter the array
+# itself and $_['hive'] indexes it with a string. That threw "Cannot convert value "hive" to type
+# System.Int32" the first time this ran in CI.
+$userRegistryRules = New-Object System.Collections.ArrayList
+foreach ($rule in (Get-Section $preset 'registry')) {
+    if ($null -eq $rule) { continue }
+    if (([string]$rule['hive']).ToLowerInvariant() -ne 'user') { continue }
+    if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'registry' -Item $rule)) { continue }
+    [void]$userRegistryRules.Add($rule)
+}
+
 $provisionConfig = [pscustomobject]@{
     # Everything below is filtered through the resolved switches, so provision.json describes what
     # this build actually intends to do rather than what the preset text happens to contain.
@@ -457,15 +475,7 @@ $provisionConfig = [pscustomobject]@{
             @($provision['winget'] | Where-Object { Test-ToggleEnabled -Resolution $toggles -Section 'winget' -Item $_ })
         } else { @() })
     offline  = @($offlineEntries)
-    # Only the user-hive rules are repeated at first logon. The offline pass writes them into the
-    # new-user profile template, but the theme Windows applies on the first logon overwrites
-    # several of them (AppsUseLightTheme, SystemUsesLightTheme, WallPaper), so first boot re-applies
-    # the same rules to the live HKCU. Machine hives need no second pass: nothing rewrites them
-    # while the machine boots into the desktop.
-    registry = @(Get-Section $preset 'registry' | Where-Object {
-            ([string]$_['hive']).ToLowerInvariant() -eq 'user' -and
-            (Test-ToggleEnabled -Resolution $toggles -Section 'registry' -Item $_)
-        })
+    registry = @($userRegistryRules)
     languages = if ($languageConfig) { $languageConfig } else { $null }
     shell    = if ($provision -and (Test-Key -Object $provision -Key 'shell')) { $provision['shell'] } else { $null }
     features = @(if ($provision -and (Test-Key -Object $provision -Key 'features')) { $provision['features'] } else { @() })

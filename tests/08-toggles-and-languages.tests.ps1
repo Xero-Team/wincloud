@@ -167,6 +167,41 @@ if (-not ($basicPatterns | Where-Object { $_ -like 'Language.Basic*' })) {
 Write-Host 'languages: IME (Basic) and handwriting are requested per locale'
 
 $service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
+
+# ---- 04's Get-Section cannot be piped -------------------------------------------------
+# It returns the section as one object (the leading comma in its return), so `Get-Section ... |
+# Where-Object` hands the filter the whole array and $_['hive'] then indexes it with a string. That
+# threw "Cannot convert value "hive" to type System.Int32" in the first CI run of this layer while
+# every local test passed, because the test that exercises the help does it with an extra pair of
+# parentheses around the call - which captures and unrolls first.
+#
+# The function is pulled out of the script instead of re-implemented so the guard tracks the real
+# definition, and the shape 04 uses is exercised against the real preset.
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $repo 'scripts/04-service-image.ps1'), [ref]$null, [ref]$null)
+$sectionFunctions = @($ast.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-Section'
+        }, $true))
+if ($sectionFunctions.Count -ne 1) { throw 'could not find Get-Section in 04-service-image.ps1' }
+. ([scriptblock]::Create($sectionFunctions[0].Extent.Text))
+
+$pipedLines = @(($service -split "`n") | Where-Object {
+        $_ -match 'Get-Section[^\r\n|]*\|' -and $_ -notmatch '^\s*#'
+    })
+if ($pipedLines.Count -gt 0) {
+    throw "04 pipes Get-Section, which hands the filter the whole section: $($pipedLines -join '; ')"
+}
+$userRules = @(foreach ($rule in (Get-Section $preset 'registry')) {
+        if ($null -eq $rule) { continue }
+        if (([string]$rule['hive']).ToLowerInvariant() -ne 'user') { continue }
+        $rule
+    })
+if ($userRules.Count -eq 0) { throw 'the foreach form found no user-hive rules in the real preset' }
+if (@($userRules | Where-Object { ([string]$_['hive']).ToLowerInvariant() -ne 'user' }).Count -gt 0) {
+    throw 'the user-hive filter let a machine-hive rule through'
+}
+Write-Host "user-hive rules carried to first logon: $($userRules.Count)"
+
 foreach ($needle in @('/Add-Capability', '/CapabilityName:', '/LimitAccess', 'FodSource')) {
     if (-not $service.Contains($needle)) { throw "04-service-image does not install language capabilities offline: missing $needle" }
 }

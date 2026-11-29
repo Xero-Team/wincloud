@@ -93,7 +93,7 @@ if (-not $spotlight -or [string]$spotlight['value'] -ne '1') {
 # (measured on build 2026.11.29). provision.json therefore has to carry the user-hive rules into
 # first boot, and first boot has to apply them to HKCU plus repaint the desktop - writing values
 # alone leaves the running shell showing the old theme.
-if (-not ($service.Contains("registry = @(Get-Section `$preset 'registry'") -and $service.Contains("-eq 'user'"))) {
+if (-not ($service.Contains('$userRegistryRules') -and $service.Contains("-ne 'user'") -and $service.Contains('registry = @($userRegistryRules)'))) {
     throw '04 does not pass the user-hive registry rules to provision.json'
 }
 $firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
