@@ -57,17 +57,62 @@ if (Test-Path -LiteralPath $mapleZip) {
 }
 
 # ---- access -------------------------------------------------------------------------
+# provision.json is deserialised into PSCustomObjects and the script runs under StrictMode, so a
+# field that a features entry does not carry has to be probed, not indexed.
+function Get-Field {
+    param($Item, [string]$Name)
+    if (-not $Item) { return $null }
+    # The preset is parsed into nested hashtables, not PSCustomObjects, so key lookup and property
+    # lookup both have to be handled; dot access on a hashtable throws under StrictMode when the key
+    # is absent, which is exactly what an entry without `services` does.
+    if ($Item -is [System.Collections.IDictionary]) {
+        if ($Item.Contains($Name)) { return $Item[$Name] }
+        return $null
+    }
+    if ($Item.PSObject.Properties.Name -contains $Name) { return $Item.$Name }
+    return $null
+}
+
 $features = @($provision['features'])
-Write-Host "features: $(($features | ForEach-Object { $_.capability }) -join ', ')"
-$serverFeature = $features | Where-Object { [string]$_['capability'] -like 'OpenSSH.Server*' }
-if (-not $serverFeature) { throw 'OpenSSH.Server capability missing' }
-$serviceNames = @($serverFeature['services'] | ForEach-Object { [string]$_['name'] })
+Write-Host "features: $(($features | ForEach-Object { [string](Get-Field $_ 'capability') } | Where-Object { $_ }) -join ', ')"
+# The server must not come from a Feature on Demand: build 26100.9457 has no OpenSSH.Server
+# payload on Windows Update (CBS.log: 0x800f0950 / CBS_E_NO_OPTIONAL_CONTENT_FOUND_FOR_BUILD), so
+# the preset installs Win32-OpenSSH through winget and Configure-Access registers the service.
+$capabilities = @($features | ForEach-Object { [string](Get-Field $_ 'capability') } | Where-Object { $_ })
+if (@($capabilities | Where-Object { $_ -like 'OpenSSH.Server*' }).Count -gt 0) {
+    throw 'OpenSSH.Server is still installed as an on-demand capability, which this build cannot service'
+}
+$serverFeature = $features | Where-Object { @(Get-Field $_ 'services' | ForEach-Object { [string](Get-Field $_ 'name') }) -contains 'sshd' }
+if (-not $serverFeature) { throw 'no features entry declares the sshd service' }
+$serviceNames = @((Get-Field $serverFeature 'services') | ForEach-Object { [string](Get-Field $_ 'name') })
 Write-Host "services: $($serviceNames -join ', ')"
 foreach ($expected in @('sshd', 'ssh-agent')) {
     if ($serviceNames -notcontains $expected) { throw "service $expected missing from OpenSSH feature" }
 }
-foreach ($service in @($serverFeature['services'])) {
-    if (-not $service['start']) { throw "service $($service['name']) has no start mode" }
+foreach ($service in @(Get-Field $serverFeature 'services')) {
+    if (-not (Get-Field $service 'start')) { throw "service $($service['name']) has no start mode" }
+}
+
+# The SSH server package has to be in the winget list, machine-wide: Configure-Access expects
+# %ProgramFiles%\OpenSSH\sshd.exe, and a per-user MSI would land somewhere else.
+$wingetIds = @($provision['winget'] | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_['id'] } })
+Write-Host "winget ssh package: $(@($wingetIds | Where-Object { $_ -like '*OpenSSH*' }) -join ', ')"
+if (@($wingetIds | Where-Object { $_ -like 'Microsoft.OpenSSH*' }).Count -eq 0) {
+    throw 'preset does not install an OpenSSH package through winget'
+}
+$sshPackage = @($provision['winget'] | Where-Object { $_ -isnot [string] -and [string]$_['id'] -like 'Microsoft.OpenSSH*' }) | Select-Object -First 1
+if (-not $sshPackage -or [string]$sshPackage['scope'] -ne 'machine') {
+    throw 'the OpenSSH package must be installed with scope: machine'
+}
+
+# Configure-Access owns service registration now that no capability does it.
+$configureAccess = Get-Content -LiteralPath (Join-Path $repo 'provision/Configure-Access.ps1') -Raw
+foreach ($needle in @('Initialize-OpenSshServer', 'install-sshd.ps1', 'New-Service -Name sshd', 'ssh-keygen.exe', 'sshd_config')) {
+    if (-not $configureAccess.Contains($needle)) { throw "Configure-Access.ps1 does not handle $needle" }
+}
+# sshd refuses to start without host keys, and the MSI does not ship any.
+if ($configureAccess -notmatch 'ssh-keygen\.exe[\s\S]{0,200}-A') {
+    throw 'Configure-Access.ps1 does not generate sshd host keys'
 }
 
 $firewall = @($provision['firewall'])

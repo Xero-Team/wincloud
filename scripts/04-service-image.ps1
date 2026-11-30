@@ -617,7 +617,7 @@ try {
     # (Hans/Hant/Jpan/Kore/Cyrl), and a table of those names goes stale every release.
     Write-Step 'Languages'
     if ($languageConfig) {
-        $defaultPatterns = @('Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*')
+        $defaultPatterns = @('Language.Basic*', 'Language.Handwriting*')
         if (Test-Key -Object $languageConfig -Key 'capabilities') {
             $defaultPatterns = @($languageConfig['capabilities'] | Where-Object { $_ })
         }
@@ -646,9 +646,14 @@ try {
             } else { $defaultPatterns }
 
             $selected = New-Object System.Collections.ArrayList
-            foreach ($capability in @($allCapabilities | Where-Object { $_.Name -like "*~~~$locale~" })) {
-                foreach ($pattern in $patterns) {
-                    if ($capability.Name -like $pattern) { [void]$selected.Add($capability); break }
+            # 末尾必须有 *：能力名是 Language.Basic~~~zh-CN~0.0.1.0，只写到 "~" 的模式匹配不上，
+            # 2026.11.29 的构建报告里六个 locale 全是 no-match 就是因为它。只有单段族名带 BCP-47
+            # 语言段；字体能力是 Language.Fonts.Hans~~~und-HANS~0.0.1.0，名字里没有能填 locale 的
+            # 位置，所以只按名字匹配，否则一个都选不到。
+            foreach ($pattern in $patterns) {
+                $scope = if ($pattern.TrimEnd('*') -match '^Language\.[A-Za-z]+$') { "*~~~$locale~*" } else { $pattern }
+                foreach ($capability in @($allCapabilities | Where-Object { $_.Name -like $scope })) {
+                    if ($capability.Name -like $pattern) { [void]$selected.Add($capability) }
                 }
             }
             if ($selected.Count -eq 0) {

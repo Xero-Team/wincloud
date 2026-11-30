@@ -243,6 +243,41 @@ if (-not ($basicPatterns | Where-Object { $_ -like 'Language.Basic*' })) {
 }
 Write-Host 'languages: IME (Basic) and handwriting are requested per locale'
 
+# 字体能力名是 Language.Fonts.Hans~~~und-HANS~0.0.1.0：语言段位置上是文字脚本，不是 BCP-47 语言。
+# 实测这台机器上有 23 个 font 能力，Cyrl 与 Latn 都不在其中（核心字体，没有独立能力）；写成
+# Language.Fonts~~~Hans~* 这样的模式一条也匹配不到，退化成构造一个不存在的名字再让 DISM 报错。
+foreach ($locale in $locales) {
+    $entry = @($languages['install'] | Where-Object { [string]$_['locale'] -eq $locale })[0]
+    $patterns = if (@($entry['capabilities']).Count -gt 0) { @($entry['capabilities']) } else { @($languages['capabilities']) }
+    foreach ($pattern in $patterns) {
+        if ($pattern -notlike 'Language.Fonts*') { continue }
+        if ($pattern -like '*~~~*') {
+            throw "font capability pattern $pattern carries no locale slot; the script name sits where the locale would be"
+        }
+        if ($pattern -notmatch '^Language\.Fonts\.[A-Z][a-z]{3}\*$') {
+            throw "font capability pattern $pattern is not Language.Fonts.<Script>*"
+        }
+    }
+}
+# 西里尔与拉丁字体是核心组件，给它们列 font 能力只会让首启记一条装不上的失败。
+foreach ($locale in @('fr-FR', 'de-DE', 'ru-RU')) {
+    $entry = @($languages['install'] | Where-Object { [string]$_['locale'] -eq $locale })[0]
+    $patterns = if (@($entry['capabilities']).Count -gt 0) { @($entry['capabilities']) } else { @($languages['capabilities']) }
+    if (@($patterns | Where-Object { $_ -like 'Language.Fonts*' }).Count -gt 0) {
+        throw "$locale has no separate font capability; Latin and Cyrillic fonts ship in the core"
+    }
+}
+Write-Host 'languages: font capabilities are script-named and only listed where they exist'
+
+# InstallPending 是成功，不是失败：实测 Add-WindowsCapability 对手写识别返回 restartNeeded=False、
+# 状态走到 InstallPending，CBS 在会话内处理完 pending 操作就是 Installed。只认 Installed 会把一次
+# 成功的安装报成失败，首启就会重跑并再记一条。
+$languageScript = Get-Content -LiteralPath (Join-Path $repo 'provision/Configure-Languages.ps1') -Raw
+if ($languageScript -notmatch "'Installed',\s*'InstallPending'") {
+    throw 'Configure-Languages.ps1 does not accept InstallPending as a successful install state'
+}
+Write-Host 'languages: InstallPending counts as installed'
+
 $service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
 
 # ---- 04's Get-Section cannot be piped -------------------------------------------------
@@ -307,6 +342,22 @@ if ($languageText -match 'Add-WindowsCapability[^\r\n]*-Source') {
 }
 if (-not $languages['installOnline']) {
     throw 'languages.installOnline is not enabled; the image carries no packs, so nothing would install them'
+}
+
+# Regression guard: the capability name is Language.Basic~~~zh-CN~0.0.1.0, so a -like pattern that
+# stops at the trailing "~" matches nothing. Both the build step and the first-boot step had that
+# pattern, and build 2026.11.29 reported "no-match" for all six locales while the image carried
+# every one of them.
+foreach ($path in @('scripts/04-service-image.ps1', 'provision/Configure-Languages.ps1')) {
+    $text = Get-Content -LiteralPath (Join-Path $repo $path) -Raw
+    if ($text -match '-like "\*~~~\$locale~"') {
+        throw "$path matches language capabilities with a pattern that cannot match their names"
+    }
+}
+# An absent capability is not listed at all, so selecting from the local list alone can never install
+# a language that the image does not already carry.
+if ($languageText -notmatch 'Language\.Basic~~~|~~~\$locale~0\.0\.1\.0|Get-CapabilityName') {
+    throw 'Configure-Languages.ps1 never constructs a capability name for a locale that is not listed locally'
 }
 $firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
 if (-not $firstBoot.Contains('Configure-Languages.ps1')) {

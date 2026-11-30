@@ -37,10 +37,24 @@ function Write-EdgeLog {
 
 # The path Edge's own installer uses for a machine-wide install. A per-user install lands under
 # %LOCALAPPDATA%; both are checked, because "not found in one place" is not "removed".
+#
+# Removal is judged by the product's registration, not by a single executable path. On build
+# 2026.11.29 Edge had already migrated to the shared-core layout: the app directory was gone, yet
+# C:\Program Files (x86)\Microsoft\EdgeCore\<version>\msedge.exe still sat on disk. That copy is the
+# payload the WebView2 runtime hard-links to (same file IDs as
+# EdgeWebView\Application\<version>\msedge.dll), so it must stay - it belongs to the runtime, not to
+# the browser - and a path check alone cannot tell the two apart.
 $edgeExeCandidates = @(
     (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
     (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\Application\msedge.exe')
 )
+
+# Every place Edge registers itself as an installed product.
+$edgeRegistrations = @{
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' = 'Edge Stable update client'
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Edge\BLBeacon' = 'Edge beacon (version reporting)'
+    'HKLM:\SOFTWARE\Classes\microsoft-edge' = 'microsoft-edge protocol handler'
+}
 
 Write-EdgeLog '=== Edge removal start ==='
 
@@ -93,6 +107,41 @@ $remaining = @($edgeExeCandidates | Where-Object { $_ -and (Test-Path -LiteralPa
 if ($remaining.Count -gt 0) {
     Write-EdgeLog "Edge still present after removal: $($remaining -join ', ')"
     exit 1
+}
+
+# The registration check is the authoritative one: an Edge install that renamed its directories or
+# moved to the shared core keeps these keys, and their absence is what "not installed" means.
+$registeredApplications = Get-ItemProperty -Path 'HKLM:\SOFTWARE\RegisteredApplications' -ErrorAction SilentlyContinue
+$stillRegistered = New-Object System.Collections.ArrayList
+foreach ($key in $edgeRegistrations.Keys) {
+    if (Test-Path -LiteralPath $key) { [void]$stillRegistered.Add("$($edgeRegistrations[$key]) ($key)") }
+}
+if ($registeredApplications -and @($registeredApplications.PSObject.Properties.Name) -contains 'Microsoft Edge') {
+    [void]$stillRegistered.Add('RegisteredApplications\Microsoft Edge')
+}
+if ($stillRegistered.Count -gt 0) {
+    Write-EdgeLog "Edge is still registered: $($stillRegistered -join ', ')"
+    exit 1
+}
+
+# The shared core belongs to WebView2 once the browser is gone; say so instead of leaving a 1.5 GB
+# directory that looks like a failed removal.
+foreach ($shared in @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeCore'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView'))) {
+    if (Test-Path -LiteralPath $shared) {
+        Write-EdgeLog "kept (WebView2 runtime payload): $shared"
+    }
+}
+$shortcuts = @(
+    (Join-Path $env:Public 'Desktop\Microsoft Edge.lnk'),
+    (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Microsoft Edge.lnk')
+)
+foreach ($shortcut in $shortcuts) {
+    if (Test-Path -LiteralPath $shortcut) {
+        Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue
+        Write-EdgeLog "removed leftover shortcut: $shortcut"
+    }
 }
 
 Write-EdgeLog 'Edge removed'

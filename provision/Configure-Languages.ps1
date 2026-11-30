@@ -55,10 +55,16 @@ if (-not $config.languages) {
 
 $default = if ($config.languages.default) { [string]$config.languages.default } else { 'en-US' }
 $locales = New-Object System.Collections.ArrayList
+# 单个 locale 可以覆盖全局能力列表（拉丁语系没有独立的 font 包，只装 Basic）。原来的实现只读
+# 全局列表，per-locale 覆盖被静默忽略，于是 fr-FR/de-DE 也会去要 Language.Fonts~~~fr-FR~。
+$localeOverrides = @{}
 foreach ($entry in @($config.languages.install)) {
     if (-not $entry -or -not $entry.locale) { continue }
     if ($null -ne $entry.enabled -and -not [bool]$entry.enabled) { continue }
-    [void]$locales.Add([string]$entry.locale)
+    $locale = [string]$entry.locale
+    [void]$locales.Add($locale)
+    $own = @($entry.capabilities | Where-Object { $_ })
+    if ($own.Count -gt 0) { $localeOverrides[$locale] = $own }
 }
 
 $failures = New-Object System.Collections.ArrayList
@@ -72,7 +78,7 @@ $installOnline = $true
 if ($config.languages.PSObject.Properties.Name -contains 'installOnline' -and $null -ne $config.languages.installOnline) {
     $installOnline = [bool]$config.languages.installOnline
 }
-$patterns = @('Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*')
+$patterns = @('Language.Basic*', 'Language.Handwriting*')
 if ($config.languages.PSObject.Properties.Name -contains 'capabilities' -and @($config.languages.capabilities).Count -gt 0) {
     $patterns = @($config.languages.capabilities | Where-Object { $_ })
 }
@@ -84,46 +90,103 @@ Write-LanguageLog "mode: $(if ($installOnline) { 'install missing packs from Win
 $capabilities = @(Get-WindowsCapability -Online -ErrorAction SilentlyContinue)
 Write-LanguageLog "capabilities on this system: $($capabilities.Count)"
 
+# 缺一个语言的包时，Get-WindowsCapability 里根本没有它的名字——按需功能只有装进镜像、或从源下到
+# 本机之后才会被列出来。原实现"先枚举再过滤"，于是 build 2026.11.29 上六个 locale 全部落到
+# "no capability for X on this system"，installOnline 一次都没被执行过。真正能触发下载的是用固定
+# 名字调 Add-WindowsCapability：Language.Basic~~~<locale>~0.0.1.0 这一族名字在客户端版本上是稳定的。
+#
+# 只有单段族名走这个规则。字体能力是按文字脚本命名的（Language.Fonts.Hans~~~und-HANS~0.0.1.0），
+# 名字里没有可以填 locale 的位置，拼出来的 Language.Fonts.Hans~~~zh-CN~0.0.1.0 根本不存在，
+# 让 DISM 去报 0x800f080c 只是把错误推后。这类模式返回 $null，调用方记成明确失败。
+function Get-CapabilityName {
+    param([Parameter(Mandatory)][string]$Pattern, [Parameter(Mandatory)][string]$Locale)
+    $family = $Pattern.TrimEnd('*')
+    if ($family -notmatch '^Language\.[A-Za-z]+$') { return $null }
+    return '{0}~~~{1}~0.0.1.0' -f $family, $Locale
+}
+
+# 同一个判断也决定"按 locale 过滤"还是"按名字匹配"：只有单段族名带 BCP-47 语言段。
+function Test-LocaleScoped {
+    param([Parameter(Mandatory)][string]$Pattern)
+    return ($Pattern.TrimEnd('*') -match '^Language\.[A-Za-z]+$')
+}
+
+function Get-CapabilityState {
+    param([Parameter(Mandatory)][string]$Name)
+    $found = @($capabilities | Where-Object { $_.Name -eq $Name }) | Select-Object -First 1
+    if ($found) { return [string]$found.State }
+    return 'absent'
+}
+
+# 常见失败码的含义，直接写进日志：首启是无人的，事后只有一个日志文件可看。
+$capabilityHints = @{
+    '0x800f0950' = 'this build has no Features on Demand payload (CBS_E_NO_OPTIONAL_CONTENT_FOUND_FOR_BUILD); install from the FOD ISO at build time'
+    '0x800f0954' = 'Windows Update is redirected to a WSUS server by policy'
+    '0x800f081f' = 'no source available for this capability'
+    '0x800f0906' = 'the payload needs the internet and it is unreachable'
+}
+
 foreach ($locale in $locales) {
-    $selected = New-Object System.Collections.ArrayList
-    foreach ($capability in @($capabilities | Where-Object { $_.Name -like "*~~~$locale~" })) {
-        foreach ($pattern in $patterns) {
-            if ($capability.Name -like $pattern) { [void]$selected.Add($capability); break }
+    $localePatterns = if ($localeOverrides.ContainsKey($locale)) { $localeOverrides[$locale] } else { $patterns }
+    $names = New-Object System.Collections.ArrayList
+    foreach ($pattern in $localePatterns) {
+        # 本机已经列出的名字带真实版本后缀，优先用；没有就按固定名字去要。
+        # 注意末尾的 *：能力名是 Language.Basic~~~zh-CN~0.0.1.0，只写到 "~" 的 -like 模式永远
+        # 匹配不上；2026.11.29 的首启正是因为这个少写的星号，把六个 locale 全判成"系统上没这个
+        # 能力"，而镜像里六个语言的能力其实都在。
+        $listed = if (Test-LocaleScoped -Pattern $pattern) {
+            @($capabilities | Where-Object { $_.Name -like "*~~~$locale~*" -and $_.Name -like $pattern })
+        } else {
+            # 字体这类按文字脚本命名的能力不带 locale，按名字匹配即可（它们总能被列出来：
+            # 不在本机的会以 NotPresent 出现，payload 在 Windows Update 上）。
+            @($capabilities | Where-Object { $_.Name -like $pattern })
         }
-    }
-    if ($selected.Count -eq 0) {
-        Write-LanguageLog "no capability for $locale on this system"
-        [void]$failures.Add("language:$locale")
-        continue
+        if ($listed.Count -gt 0) {
+            foreach ($capability in $listed) { [void]$names.Add([string]$capability.Name) }
+            continue
+        }
+        $constructed = Get-CapabilityName -Pattern $pattern -Locale $locale
+        if (-not $constructed) {
+            Write-LanguageLog "no capability on this system matches: $pattern ($locale)"
+            [void]$failures.Add("language:$pattern/$locale")
+            continue
+        }
+        [void]$names.Add($constructed)
     }
 
-    foreach ($capability in $selected) {
-        $name = [string]$capability.Name
-        if ($capability.State -eq 'Installed') {
+    foreach ($name in $names) {
+        $state = Get-CapabilityState -Name $name
+        if ($state -eq 'Installed') {
             Write-LanguageLog "already installed: $name"
             continue
         }
         if (-not $installOnline) {
-            Write-LanguageLog "missing (install skipped): $name"
+            Write-LanguageLog "missing (install skipped): $name (state: $state)"
             [void]$failures.Add("language:$name")
             continue
         }
         try {
-            Write-LanguageLog "installing from Windows Update: $name"
+            Write-LanguageLog "installing from Windows Update: $name (state: $state)"
             $result = Add-WindowsCapability -Online -Name $name -ErrorAction Stop
-            $stateNow = [string]$result.RestartNeeded
-            Write-LanguageLog "install returned: $name restartNeeded=$stateNow"
+            Write-LanguageLog "install returned: $name restartNeeded=$([string]$result.RestartNeeded)"
         } catch {
-            Write-LanguageLog "install failed: $name - $($_.Exception.Message)"
+            $message = $_.Exception.Message
+            Write-LanguageLog "install failed: $name - $message"
+            $code = ([regex]::Match($message, '0x[0-9a-fA-F]{8}')).Value.ToLowerInvariant()
+            if ($code -and $capabilityHints.ContainsKey($code)) {
+                Write-LanguageLog "  hint: $($capabilityHints[$code])"
+            }
             [void]$failures.Add("language:$name")
             continue
         }
-        # Read back: Add-WindowsCapability reports success per package, and a pack that landed in
-        # "Install Pending" is not usable until the pending operations are processed.
+        # 回读，而不是只看 cmdlet 没抛异常。注意 InstallPending 也是成功：实测 build 26100.9457 上
+        # Add-WindowsCapability 对 Language.Handwriting~~~ja-JP~0.0.1.0 返回 restartNeeded=False、
+        # 状态立刻变成 InstallPending（CBS 在会话内处理完 pending 操作即转为 Installed），这时
+        # 判成失败等于把一次成功的安装报成错误。
         $after = Get-WindowsCapability -Online -Name $name -ErrorAction SilentlyContinue
         $stateAfter = if ($after) { [string]$after.State } else { 'absent' }
         Write-LanguageLog "state after install: $name -> $stateAfter"
-        if ($stateAfter -ne 'Installed') { [void]$failures.Add("language:$name") }
+        if ($stateAfter -notin @('Installed', 'InstallPending')) { [void]$failures.Add("language:$name") }
     }
 }
 

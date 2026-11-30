@@ -106,12 +106,13 @@ toggles:
   profiles:                              # 套餐 = 组合的组合
     vm-dev: [deekos-safe, deekos-services, privacy-deny]
     vm-dev-max: [deekos-safe, deekos-services, privacy-deny, deekos-risky]
-    stock-like: [keep-apps, keep-defender, keep-winre, keep-wallpapers]
+    stock-like: [keep-apps, keep-defender, keep-winre, keep-wallpapers, keep-crash-reporting]
   groups:
     deekos-services: { enable: ['id:dsvc-*'] }
     deekos-risky:    { enable: ['risk:risky'] }
     privacy-deny:    { enable: ['registry:*\ConsentStore\*'] }
     keep-winre:      { disable: ['command:*reagentc*'] }
+    keep-crash-reporting: { disable: ['id:dsvc-wersvc-off'] }
   disable: ['appx:Microsoft.WindowsStore']   # 最后一道单项覆盖
 ```
 
@@ -148,14 +149,21 @@ toggles:
 ```yaml
 languages:
   default: en-US                                  # 显示语言仍是英文
-  capabilities: ['Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*']
+  capabilities: ['Language.Basic*', 'Language.Handwriting*']
   installOnline: true                             # 镜像里没有就让首启去 WU 装
   install:
     - locale: zh-CN
+      capabilities: ['Language.Basic*', 'Language.Handwriting*', 'Language.Fonts.Hans*']
     - locale: ja-JP
+      capabilities: ['Language.Basic*', 'Language.Handwriting*', 'Language.Fonts.Jpan*']
     - locale: ko-KR
+      capabilities: ['Language.Basic*', 'Language.Handwriting*', 'Language.Fonts.Kore*']
     - locale: fr-FR
-      capabilities: ['Language.Basic*']           # 拉丁语系没有独立字体包
+      capabilities: ['Language.Basic*']           # 拉丁字母的字体是核心组件，没有独立字体包
+    - locale: de-DE
+      capabilities: ['Language.Basic*']
+    - locale: ru-RU
+      capabilities: ['Language.Basic*', 'Language.Handwriting*']
 ```
 
 **构建期（可选，镜像自包含）。** 配了仓库变量 `FOD_ISO_URL`（可选 `FOD_ISO_SHA256`）时，
@@ -171,9 +179,24 @@ languages:
 `windows-update-on` 组合默认生效的原因。把 `languages.installOnline` 设为 `false` 就变成只校验。
 
 **IME 和手写识别都在能力包里，不需要单独配。** 每个语言的能力按 locale 后缀（`~~~zh-CN~`）从系统里
-发现，再按 `Language.Basic*` / `Language.Handwriting*` / `Language.Fonts*` 三条模式筛——微软拼音、
-日语 IME、韩语 IME 随 `Language.Basic` 一起进来，手写识别在 `Language.Handwriting` 里。字体能力名是
-按文字体系命名的（Hans/Hant/Jpan/Kore/Cyrl），写死一张表每个版本都会过期，所以这里用模式匹配。
+发现，再按该 locale 的模式筛——微软拼音、日语 IME、韩语 IME 随 `Language.Basic` 一起进来，手写识别在
+`Language.Handwriting` 里。字体能力是按文字脚本按名的（`Language.Fonts.Hans~~~und-HANS~0.0.1.0`），
+名字里没有能填 locale 的位置，所以这类模式只按名字匹配、不被 locale 过滤，并且只能在用到它的 locale
+下逐个写出来。实测 2026.11.29 的镜像（build 26100.9457）上能力列表一共 424 条：
+
+| 能力族 | 实测状态 |
+| --- | --- |
+| `Language.Basic~~~<locale>~0.0.1.0` | 六个 locale 全部 `Installed`（IME 已在镜像里） |
+| `Language.OCR~~~<locale>~0.0.1.0` | 六个全部 `Installed` |
+| `Language.Handwriting~~~<locale>~0.0.1.0` | 只有 en-US 是 `Installed`；zh-CN 是 `Staged`，其余 `NotPresent` |
+| `Language.Fonts.Hans/Jpan/Kore~~~und-*~0.0.1.0` | 三个也是 `Installed` |
+| `Language.Fonts.Cyrl` / `Latn` | **不存在**：西里尔与拉丁字体是核心组件，没有独立能力 |
+
+所以首启真正要装的是手写识别。实测 `Add-WindowsCapability -Online -Name
+Language.Handwriting~~~ja-JP~0.0.1.0`（装机状态下，`NotPresent`）返回成功，状态从 `NotPresent` 走到
+`InstallPending`，说明这条路径在这张介质上确实拿得到载荷——它和 `OpenSSH.Server` 不同，后者在 CBS
+日志里是 `CBS_E_NO_OPTIONAL_CONTENT_FOUND_FOR_BUILD`。`InstallPending` 计为成功，否则一次成功的安装
+会被记成失败。
 
 两条路都没有成功时不会假装成功：`04` 在构建期把每个能力记进 `report/service.json` 的 `languages`
 （`skipped` 带原因），首启那份记进 `C:\Windows\Logs\Provision.log` 并把语言步骤记为失败。
@@ -246,14 +269,20 @@ uutils 的实现同样没有，所以装完 coreutils 后 `which git` 依然报"
 
 ### 远程访问与提权（`provision/Configure-Access.ps1`）
 
-在 shell 步骤之前执行：OpenSSH Server 装好才会创建 `HKLM\SOFTWARE\OpenSSH`，而 `DefaultShell`
+在 shell 步骤之前执行：服务端装好才会创建 `HKLM\SOFTWARE\OpenSSH`，而 `DefaultShell`
 就写在这个键下。
 
 | 项 | 做法 |
 | --- | --- |
-| SSH | `Add-WindowsCapability OpenSSH.Server~~~~0.0.1.0` + Client，`sshd`/`ssh-agent` 设为 Automatic 并拉起 |
+| SSH | winget 装 `Microsoft.OpenSSH.Preview`（machine scope），脚本注册 `sshd`/`ssh-agent` 服务、生成主机密钥；客户端仍用镜像自带的 `OpenSSH.Client` 能力 |
 | RDP | preset 里 `fDenyTSConnections=0` + NLA，显式建 3389 入站规则 |
 | sudo | `sudo config --enable <mode>`（Win11 24H2+ 才存在，缺失时记一行跳过而不是失败） |
+
+**服务端不再走按需功能。** `Add-WindowsCapability OpenSSH.Server~~~~0.0.1.0` 在这张介质上返回
+`0x800f0950`（`CBS_E_NO_OPTIONAL_CONTENT_FOUND_FOR_BUILD`，见 `C:\Windows\Logs\CBS\CBS.log`）：
+build 26100.9457 没有对应的 FoD 载荷，Windows Update 的 UOS 搜索也返回 0 条。改走 Win32-OpenSSH 的
+MSI 后，装的是普通文件而不是可选组件，服务注册、主机密钥（`ssh-keygen -A`）和最小
+`%ProgramData%\ssh\sshd_config` 都由脚本补齐。
 
 **防火墙规则按端口建，不按 `netsh` 的分组名。** 内置分组名是本地化的，中文系统上
 `netsh advfirewall firewall set rule group="remote desktop"` 一条都匹配不到，静默失效。
@@ -640,7 +669,14 @@ C:\Windows\Setup\Provision\FirstBoot.ps1
   不要指望机器自己修好。物理机版本只是拿掉了应答文件，镜像内容与虚拟机版完全相同。
 - **语言包要联网。** 那张"语言和可选功能"ISO 不在公开下载页，所以默认由首启脚本从
   Windows Update 装着：需要网络、WU 开着，并且首启会多花几十分钟。配了 `FOD_ISO_URL`
-  才会改成构建期注入，镜像才自包含。
+  才会改成构建期注入，镜像才自包含。镜像本身带的只有各语言的 `Language.Basic`（IME）与
+  `Language.OCR`；手写识别除 zh-CN 是 `Staged` 外都是 `NotPresent`，字体能力也没有 payload，
+  这两类只能从 FoD 源或 Windows Update 取。
+- **AppActions 在首启期间崩过一次，没有定论。** build 2026.11.29 的 Application 日志 00:52:30
+  记了一条 `AppActions.exe` 未处理异常 `System.Runtime.InteropServices.COMException: The RPC
+  server is unavailable. (0x800706BA)`，当时正在用 winget 装 .NET 11；因为 `WerSvc` 被关掉，
+  WER 目录是空的、没有转储。`*Copilot*` 在这张介质上一条都没删到，所以不是删包引起的。
+  要查就把 `keep-crash-reporting` 组打开再装一次，那是唯一能拿到转储的路径。
 
 ## 校验
 

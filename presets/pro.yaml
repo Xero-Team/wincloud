@@ -73,7 +73,7 @@ toggles:
     # 再加上代价明确的那批（关时间同步 / IPv6 过渡 / CD-ROM 文件系统…），只在明确需要时用。
     vm-dev-max: [deekos-safe, deekos-services, privacy-deny, deekos-risky, windows-update-on]
     # 反向组合：把删掉/关掉的东西全部打开，用于对比"原版长什么样"。
-    stock-like: [keep-apps, keep-defender, keep-windows-update, keep-winre, keep-wallpapers]
+    stock-like: [keep-apps, keep-defender, keep-windows-update, keep-winre, keep-wallpapers, keep-crash-reporting]
 
   groups:
     deekos-safe:
@@ -131,6 +131,10 @@ toggles:
         - 'path:Windows\Web\Wallpaper'
         - 'path:Windows\Web\4K'
         - 'path:Windows\Web\Screen'
+    # 崩溃取证用：WerSvc 关掉后 WER 目录是空的，崩溃只剩一个模态对话框，
+    # 既没有转储也没有事件。要查为什么某个系统组件崩了就把这个组打开。
+    keep-crash-reporting:
+      disable: ['id:dsvc-wersvc-off']
 
 appx:
   # --- 消费级预装与推荐内容 ---
@@ -166,10 +170,14 @@ appx:
   # 需要 GUI 商店时把这条 enabled 改 false 并重建。
   - id: Microsoft.WindowsStore
     reason: 默认关闭；软件安装统一走包管理器（winget）
+  # StorePurchaseApp 是 Store 的付费购买前端。Store 本体删掉后它只是留在 WindowsApps 里的
+  # 空壳（实测 2026.11.29 镜像里剩两个版本目录），一并删掉，免得"Store 已关"却还能看到它的组件。
+  - id: Microsoft.StorePurchaseApp
+    reason: Store 的购买前端，Store 关掉后无宿主
 
   # --- Edge ---
-  # 本 preset 已关闭 Windows Update，所以"更新会把 Edge 装回来"这条不再适用；关掉它的代价是
-  # 部分系统组件回退到 WebView2/IE 模式的行为。需要时把 enabled 改 true。
+  # Edge 本体由首启的 provision.edge（EdgeRemover）卸载，这里只管它作为 appx 的存在。
+  # 关掉这条的代价是部分系统组件回退到 WebView2/IE 模式的行为。需要时把 enabled 改 true。
   - id: Microsoft.MicrosoftEdge.Stable
     enabled: false
     reason: 移除后部分组件的默认浏览器行为变化，需要时可打开
@@ -203,22 +211,32 @@ languages:
   # 所以新装好的系统仍然是英文界面，其它语言只作为可切换项存在。
   default: en-US
   # 每个 locale 默认装哪些能力。Language.Basic* 里带着该语言的 IME（微软拼音 / 日语 IME /
-  # 韩语 IME），Language.Handwriting* 是手写识别，Language.Fonts* 是该文字的字体。
-  capabilities: ['Language.Basic*', 'Language.Fonts*', 'Language.Handwriting*']
+  # 韩语 IME），Language.Handwriting* 是手写识别。
+  capabilities: ['Language.Basic*', 'Language.Handwriting*']
   # 首启发现某个语言的能力还缺着时，让 Windows Update 去装（Add-WindowsCapability -Online 不带
   # source 才会走 WU）。关掉它等于"只校验不安装"：镜像里没有的能力会记为失败而不是去下载。
   installOnline: true
+  # 实测 2026.11.29 的镜像（build 26100.9457）：六个语言的 Language.Basic 与 Language.OCR 全部
+  # Installed，Language.Handwriting 只有 en-US 是 Installed、zh-CN 是 Staged、其余 NotPresent，
+  # 所以首启真正要补的是手写识别和字体。
+  #
+  # 字体能力的名字是 Language.Fonts.<文字脚本>~~~und-<大写脚本>~0.0.1.0（Hans/Jpan/Kore…），
+  # 没有 BCP-47 语言段，所以不被 locale 过滤，只能在用到它的 locale 下按名字显式列出来。
+  # 拉丁和西里尔字母的字体是核心组件，没有对应的 font 能力，装 Basic 就够——实测能力列表里
+  # 只有 23 个脚本，Cyrl/Latn 都不在其中。
   install:
     - locale: zh-CN
+      capabilities: ['Language.Basic*', 'Language.Handwriting*', 'Language.Fonts.Hans*']
     - locale: ja-JP
+      capabilities: ['Language.Basic*', 'Language.Handwriting*', 'Language.Fonts.Jpan*']
     - locale: ko-KR
-    # 拉丁语系的字体是核心组件，没有独立的 font capability，装 Basic 就够。
+      capabilities: ['Language.Basic*', 'Language.Handwriting*', 'Language.Fonts.Kore*']
     - locale: fr-FR
       capabilities: ['Language.Basic*']
     - locale: de-DE
       capabilities: ['Language.Basic*']
     - locale: ru-RU
-      capabilities: ['Language.Basic*', 'Language.Fonts*']
+      capabilities: ['Language.Basic*', 'Language.Handwriting*']
 
 registry:
   # 系统级：关闭休眠（省下与内存等大的 hiberfil.sys，也让无人值守的电源行为更可预测）
@@ -1216,6 +1234,12 @@ provision:
     - Microsoft.PowerShell
     - Microsoft.Coreutils
     - Git.Git
+    # SSH 服务端。不用按需功能 OpenSSH.Server：本镜像（26100.9457/预览版介质）没有对应的 FoD
+    # 载荷，Add-WindowsCapability 报 0x800f0950，Windows Update 上也取不到。Win32-OpenSSH 是
+    # machine scope 的 MSI，装到 Program Files\OpenSSH；服务的注册与主机密钥由首启
+    # Configure-Access.ps1 完成。清单里只有 Preview（微软自己的发布通道就这么命名）。
+    - id: Microsoft.OpenSSH.Preview
+      scope: machine
     - JanDeDobbeleer.OhMyPosh
     - Microsoft.PowerToys
     - Microsoft.VisualStudioCode
@@ -1301,11 +1325,15 @@ provision:
     - 'if exist C:\Windows\System32\Recovery\Winre.wim del /f /q C:\Windows\System32\Recovery\Winre.wim'
     - 'if exist C:\Recovery\WindowsRE rmdir /s /q C:\Recovery\WindowsRE'
 
-  # 远程访问与本地提权。首启执行，OpenSSH 的两个 capability 载荷在 Win11 镜像内自带，
-  # 不需要联网下载 FoD。
+  # 远程访问与本地提权。首启执行。
+  #
+  # 服务端不用按需功能 OpenSSH.Server：build 2026.11.29 上 Add-WindowsCapability 报 0x800f0950
+  # (CBS_E_NO_OPTIONAL_CONTENT_FOUND_FOR_BUILD)——该 build 没有对应的 FoD 载荷，Windows Update 上
+  # 也拿不到（CBS.log 里逐条可查）。改成 winget 的 Win32-OpenSSH（见 winget 段的
+  # Microsoft.OpenSSH.Preview），二进制铺到 Program Files\OpenSSH，服务由 Configure-Access 注册。
+  # 客户端能力是镜像自带的（OpenSSH.Client 状态 Installed），保留不占额外体积。
   features:
-    - capability: OpenSSH.Server~~~~0.0.1.0
-      services:
+    - services:
         - name: sshd
           start: Automatic
         - name: ssh-agent
