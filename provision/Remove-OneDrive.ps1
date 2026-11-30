@@ -82,27 +82,41 @@ function Remove-Tree {
     }
 }
 
-# PendingFileRenameOperations is a REG_MULTI_SZ read once by Session Manager at boot. A pair of
-# "\??\<path>" followed by an empty string means "delete this file"; the trailing empty entry ends
-# the list.
+# PendingFileRenameOperations is a REG_MULTI_SZ read once by Session Manager at boot. It is a flat
+# list of pairs: "\??\<path>" followed by an empty string means "delete this entry". Directories can
+# be deleted the same way, so they come after the files they hold, deepest first, and each one is
+# empty by the time its own entry is reached.
 function Register-PendingDelete {
     param([Parameter(Mandatory)][string]$Root)
 
     $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
-    $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction SilentlyContinue)
-    if ($files.Count -eq 0) { return $false }
+    $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Sort-Object -Property { $_.FullName.Length } -Descending)
+    $directories = @(Get-ChildItem -LiteralPath $Root -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+            Sort-Object -Property { $_.FullName.Length } -Descending)
+    # -Recurse never returns the root itself, and the root is the entry that removes the OneDrive
+    # directory. Its parent (AppData\Local\Microsoft) is shared and has to stay.
+    $rootItem = @(Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue)
+    $items = @($files) + @($directories) + @($rootItem)
+    if ($items.Count -eq 0) { return $false }
 
     $entries = New-Object System.Collections.ArrayList
-    foreach ($existing in @((Get-ItemProperty -Path $key -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue).PendingFileRenameOperations)) {
-        if ($existing) { [void]$entries.Add([string]$existing) }
+    # Existing entries are copied as pairs before anything is appended. Filtering out the empty
+    # strings - a plain truthiness test - drops the second half of every delete pair queued by
+    # another component and shifts the whole list by one, so the pairs after it no longer mean what
+    # they say.
+    $existing = @((Get-ItemProperty -Path $key -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue).PendingFileRenameOperations)
+    for ($i = 0; $i + 1 -lt $existing.Count; $i += 2) {
+        [void]$entries.Add([string]$existing[$i])
+        [void]$entries.Add([string]$existing[$i + 1])
     }
-    foreach ($file in $files) {
-        [void]$entries.Add('\??\' + $file.FullName)
+    foreach ($item in $items) {
+        [void]$entries.Add('\??\' + $item.FullName)
         [void]$entries.Add('')
     }
     New-ItemProperty -Path $key -Name 'PendingFileRenameOperations' -PropertyType MultiString `
         -Value ([string[]]$entries.ToArray()) -Force | Out-Null
-    Write-OneDriveLog "scheduled for deletion at next boot: $($files.Count) file(s) under $Root"
+    Write-OneDriveLog "scheduled for deletion at next boot: $($files.Count) file(s) and $($directories.Count + $rootItem.Count) directory(ies) under $Root"
     return $true
 }
 

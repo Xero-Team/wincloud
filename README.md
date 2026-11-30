@@ -476,8 +476,13 @@ OneDrive 在零售版里**不是 appx**：`Get-AppxPackage *OneDrive*` 为空，
   再 `takeown` + `icacls` 后删掉残留目录与 System32/SysWOW64 下的安装器。
 
 删安装器是关键一步：没有它，下次登录、Store 渠道更新或就地升级都会把 OneDrive 装回来。
-实测首次跑会卡在 `adal.dll` 拒绝访问——因为用户目录的 ACL 与残留进程；补上按路径停进程与
-takeown 后完整通过（无进程、无目录、无安装器）。
+
+删不掉的（2026.11.30.21 实测是 `FileSyncShell64.dll`，被资源管理器加载的同步外壳扩展占着）
+写进 `PendingFileRenameOperations`，由 Session Manager 在下次开机时删掉。这个值是一串**成对的**
+字符串：`\??\<路径>` 后面跟一个空串表示"删掉它"。写的时候必须按对拷贝已有条目——曾经用
+`if ($existing)` 过滤，把别的组件排好的删除对里的空串丢掉，整个列表错位一格，开机时那对变成
+"重命名"，残留原样留了下来。目录也可以这样删，但必须排在文件之后、由深到浅，最后才是根目录
+（`-Recurse` 不会返回根，而根正是 `...\Microsoft\OneDrive` 本身，父目录 `Microsoft` 要留着）。
 
 ### 关闭 Microsoft Store
 

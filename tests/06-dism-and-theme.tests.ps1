@@ -146,6 +146,26 @@ foreach ($needle in @('OneDriveSetup.exe', 'takeown.exe', 'Register-PendingDelet
         throw "first-boot removal lost $needle, so nothing deletes the installers"
     }
 }
+# Regression, measured on 2026.11.30.21: the existing list was copied with a truthiness filter
+# (`if ($existing)`), which dropped the empty second half of every delete pair another component had
+# queued. The whole list shifted by one, so the boot-time deletes ran as a rename and the OneDrive
+# tree survived the restart. Pairs are copied by index now, and directories are scheduled too,
+# otherwise the empty tree stays behind after the files are gone.
+if ($oneDriveScript -match '(?m)^\s*if \(\$existing\)') {
+    throw 'Register-PendingDelete still filters existing entries by truthiness, which breaks delete pairs'
+}
+if ($oneDriveScript -notmatch '\$i \+= 2') {
+    throw 'Register-PendingDelete must copy existing entries as pairs, not one entry at a time'
+}
+if ($oneDriveScript -notmatch 'Recurse -Directory') {
+    throw 'Register-PendingDelete schedules files only, so the empty OneDrive tree survives the boot'
+}
+# -Recurse does not return the root, and the root is the entry that removes the OneDrive directory
+# itself: without it the boot leaves an empty folder behind (measured on 2026.11.30.21+fix).
+if ($oneDriveScript -notmatch 'Get-Item -LiteralPath \$Root') {
+    throw 'Register-PendingDelete never schedules the root directory, so an empty OneDrive folder survives'
+}
+Write-Host 'onedrive: pending deletes keep existing pairs and cover the residual directories'
 Write-Host 'onedrive: installers deleted at first boot (the mounted image cannot persist the ACL change)'
 Write-Host 'onedrive: policy pinned, removal at first boot'
 
