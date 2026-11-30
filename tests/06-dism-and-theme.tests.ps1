@@ -186,6 +186,15 @@ if ($oneDriveScript -notmatch 'Recurse -Directory') {
 if ($oneDriveScript -notmatch 'Get-Item -LiteralPath \$Root') {
     throw 'Register-PendingDelete never schedules the root directory, so an empty OneDrive folder survives'
 }
+# Measured on 2026.11.30.22: OOBE's per-user installer creates C:\Users\admin\OneDrive and the
+# uninstaller leaves it behind, empty and ReadOnly. It is removed only when empty, because on an
+# in-place upgrade that folder can still hold the user's synced files.
+if ($oneDriveScript -notmatch "Join-Path \`$userDir\.FullName 'OneDrive'") {
+    throw 'Remove-OneDrive.ps1 never removes the empty OneDrive folder left in the user profile'
+}
+if ($oneDriveScript -notmatch 'Get-ChildItem -LiteralPath \$profileFolder') {
+    throw 'the profile OneDrive folder must be checked for contents before it is deleted'
+}
 Write-Host 'onedrive: pending deletes keep existing pairs and cover the residual directories'
 Write-Host 'onedrive: installers deleted at first boot (the mounted image cannot persist the ACL change)'
 Write-Host 'onedrive: policy pinned, removal at first boot'

@@ -7,10 +7,12 @@
     C:\Windows\System32\OneDriveSetup.exe installs per user during OOBE. So there is no
     provisioned package for 04-service-image to drop, and Remove-AppxPackage has nothing to act on.
 
-    The primary removal happens earlier, at build time: image.removePaths deletes both
-    OneDriveSetup.exe binaries from the mounted image, so OOBE has nothing to install and a new
-    profile never gets a OneDrive directory. This script is the second line of defence for images
-    that already have it (in-place upgrade, a Store-delivered update, a hand-built image):
+    The installers stay in the image on purpose: on the mounted image their ACL is
+    TrustedInstaller-owned and changing it makes DISM refuse to commit, so the binaries are only
+    deleted here, at first boot. OOBE therefore still runs the per-user installer once, which
+    leaves the program directory and an empty OneDrive folder in the profile. This script removes
+    all of it, and also covers images that already had OneDrive installed (in-place upgrade, a
+    Store-delivered update, a hand-built image):
 
       1. Run the vendor's own uninstaller (OneDriveSetup.exe /uninstall) while it still exists.
          That is the only step that also cleans HKCR/HKLM registrations other components query.
@@ -176,6 +178,18 @@ $leftovers = New-Object System.Collections.ArrayList
 foreach ($userDir in @(Get-ChildItem -Path (Join-Path $env:SystemDrive 'Users') -Directory -ErrorAction SilentlyContinue)) {
     [void]$leftovers.Add((Join-Path $userDir.FullName 'AppData\Local\Microsoft\OneDrive'))
     [void]$leftovers.Add((Join-Path $userDir.FullName 'AppData\Roaming\Microsoft\OneDrive'))
+    # The visible folder in the profile is created by the per-user installer and the uninstaller
+    # leaves it behind: empty and ReadOnly (measured on 2026.11.30.22, C:\Users\admin\OneDrive,
+    # 0 items). Only an empty one is removed - on an in-place upgrade it can still hold files the
+    # user synced, and those are not ours to delete.
+    $profileFolder = Join-Path $userDir.FullName 'OneDrive'
+    if (Test-Path -LiteralPath $profileFolder) {
+        if (@(Get-ChildItem -LiteralPath $profileFolder -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+            [void]$leftovers.Add($profileFolder)
+        } else {
+            Write-OneDriveLog "kept (not empty): $profileFolder"
+        }
+    }
 }
 
 foreach ($path in $leftovers) {
