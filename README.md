@@ -779,6 +779,33 @@ C:\Windows\Setup\Provision\FirstBoot.ps1
 因为 `07-verify` 要按无人值守版的布局复查介质，而下一次打包也必须还能拿到它。`07-verify` 里
 两条断言盯着这件事（物理机 ISO 存在、应答文件已复位）。
 
+## Windows 11 Enterprise LTSC 2024
+
+第二条流水线，`.github/workflows/build-image-ltsc.yml` + `presets/ltsc.yaml`。步骤与销售版那条一一对应，
+差别只有四处，全部来自介质本身：
+
+| 项 | 销售版 | LTSC |
+| --- | --- | --- |
+| 源 ISO | Fido 解析零售直链 | 固定 `LTSC_ISO_URL` + `LTSC_ISO_SHA256`（LTSC 不在下载连接器里，Fido 拿不到） |
+| 版本 | `-Edition Pro` | `-Edition 'Enterprise LTSC'`（映像名里没有年份；评估版介质常写成 `… LTSC 2024`） |
+| 安装密钥 | 模板里的零售通用密钥 | `LTSC_PRODUCT_KEY`：空 = 去掉 ProductKey（评估版介质自带授权），有值 = 替换（批量许可介质填 KMS 客户端密钥） |
+| 触发 / tag | 手动 + 每月 1 日 / `win11-<release>-…` | 只有手动（微软不重发 LTSC 月度介质）/ `win11-ltsc2024-…` |
+
+```bash
+Actions → build-image-ltsc → Run workflow
+gh release download win11-ltsc2024-2026.11.30.1 -p '*.7z.0*'
+```
+
+仓库变量：`LTSC_ISO_URL`（必需）、`LTSC_ISO_SHA256`（建议）、`LTSC_PRODUCT_KEY`（可选）。语言包复用
+`FOD_ISO_URL`。
+
+preset 与 `pro.yaml` 的关系是"registry 与 provision 逐字相同，appx 与 features 按介质重写"：
+消费级预装（Store、资讯、Xbox、Clipchamp、小组件…）在 LTSC 上根本不随介质分发，照抄销售版的
+规则只会得到一片 `no-match`——而 `no-match` 那一栏是"介质布局变了"的警报。`tests/09-ltsc` 同时
+断言"两段没有漂移"和"规则只覆盖 LTSC 真的带着的包"。
+
+逐条的取舍、代价与微软官方文档出处见 [`docs/ltsc-2024.md`](docs/ltsc-2024.md)。
+
 ## 已知限制
 
 - **CI 不做装后验证。** 流水线证明的是"镜像里确实没有这些包、载荷确实在镜像里"，不是"装完系统一切
@@ -822,6 +849,7 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 | `06-dism-and-theme` | `image:` 段三个开关、四条 removePaths（含 Defender 数据目录）、空 REG_SZ 守卫、Compact OS 与保留存储这两条只能在线做的命令、`prune < optimize < commit` 顺序 |
 | `07-hardening` | Defender 的 8+10 条注册表项（含 `MDCoreSvc`、`webthreatdef*`、`Sense`）与 WU 的 6 条、`SvcHostSplitThresholdInKB=0`、LLMNR/WPAD/远程协助/MMCSS 限流四个网络项、Spooler 与 WMP 网络共享、SmartScreen 三条 `risk:balanced` 规则、Click to Do 与 Windows 备份两条策略关闭、`NoInstrumentation`/`NoRecentDocsHistory`/`DisallowAnimations`/`DisableEngine`、`NoDriveTypeAutoRun`/`AllowCrossDeviceClipboard`/`AllowWindowsInkWorkspace`/`NoLockScreenCamera`/`DisableWindowsSpotlightOnSettings`/`EnableFirstLogonAnimation`/`ExcludeWUDriversInQualityUpdate`/`NoLockScreenSlideshow`/`DisableAutomaticRestartSignOn`/`DisableWindowsSpotlightOnActionCenter`/`AllowRecallEnablement`/`AllowOnlineTips`/`AllowMessageSync`/`DisableThumbsDBOnNetworkFolders`/`DisableSettingSync=2`/`DisableWindowsSpotlightWindowsWelcomeExperience`/`DisableGetStarted`/`DisableCopilotPinScreen`/`DisableFileExplorerPrelaunch`/`DisableGraphRecentItems`/`NoSystraySystemPromotion`/`NoBalloonFeatureAdvertisements`/`PreventDeviceMetadataFromNetwork`/`HideRecommendedPersonalizedSites`/`NoPinningStoreToTaskbar`/`EnableOrganizationalMessages=0`/`AllowSearchToUseLocation=0`/`PreventRemoteQueries=1`/`LetAppsAccessSystemAIModels=2`/`LetAppsGetDiagnosticInfo=2` 并各带 `risk: balanced` 断言、IoT 清单里 25 个 OK-to-disable 服务在默认组置 4、另外 10 个在 balanced 组置 4 并各自断言 `risk: balanced`，14 个 "Don't disable" 服务一条都不能出现，文档标可关但本机用途需要的 11 个（BITS/Wcmsvc/wlidsvc/TokenBroker/ClipSVC/NcbService/LicenseManager/VSS/Netlogon/RasMan/PlugPlay）同样不许动、防火墙未被误关、TCP 调优键与拒绝项、逐接口 NetBIOS 的键名前缀与回读、`ConsentStore` 九个能力在两条 hive 上都是 `Deny`、`Configure-Network` 的网络顺序、计划任务块在 `commands` 之前且走 `Disable-ScheduledTask`、注册表回读解析与比对的真实行为 |
 | `08-toggles-and-languages` | 每条规则都是开关（含首启计划任务）、组合与套餐的门控方向（含 `stock-like` 反向）、`risk:risky` 与 `drisk-*` 选中同一批规则、`risk:balanced` 与 `dsb-*` 选中同一批规则且默认关、风险等级写错会被拒绝、`gain`/`cost` 直达开关报告、写错的开关会被拒绝、重名开关会被拒绝、任务名必须是完整路径、语言段的 locale/能力模式、物理机 ISO 的不带应答文件与应答文件复位 |
+| `09-ltsc` | LTSC preset 与 `pro.yaml` 的 registry/provision/image/toggles/languages 逐字一致、appx 只列 LTSC 介质带着的三条（且不含消费级套件）、没有 IE11 可选功能、开关解析器能解析整份 LTSC preset、LTSC workflow 用固定 URL 且不读 `SOURCE_ISO_URL`、没有定时构建、两条流水线共同的磁盘/ADK/双 ISO 约束、应答文件的三种密钥模式（模板值/替换/整段去掉） |
 
 `WINCLOUD_TEST_CACHE` 指向存有 `maple-nf.zip` 的目录时，会把 preset 里钉住的哈希与实际发布的资产比对；
 不给就跳过那一条，不会误报失败。

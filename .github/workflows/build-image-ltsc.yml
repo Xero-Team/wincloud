@@ -1,0 +1,315 @@
+name: build-image-ltsc
+
+# Windows 11 Enterprise LTSC 2024 的构建。步骤与 build-image.yml 一一对应，差别集中在一处：
+# LTSC 介质拿不到 Fido 的链接。
+#
+# Fido 解析的是微软下载连接器（software-download）的零售介质，那张连接器只出 Home/Pro/Edu
+# 这些销售版；LTSC 走批量许可（Microsoft 365 管理中心的下载与密钥）或评估中心，两者都不在
+# 连接器里。所以源 ISO 只能是仓库变量里钉住的一个 URL + SHA256——这反而更符合本仓库对
+# 可复现的要求：同一 commit、同一变量，产出同一镜像。
+#
+# 另外三处与销售版不同的地方，都在下面就地注明：版本名（LTSC 的映像名里没有 "2024"）、
+# 安装密钥（评估版介质不接受零售版的通用密钥）、产物命名与 tag（不能和每月 Pro 构建撞车）。
+#
+# 没有定时构建：微软不为 LTSC 重发月度介质，定时跑只会把同一份 ISO 再烤一遍。质量更新由
+# 目标机自己从 Windows Update 收（preset 保留了 WU）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: 'install.wim 里的映像名（结尾精确匹配）。评估版介质常写成 Windows 11 Enterprise LTSC 2024'
+        default: 'Enterprise LTSC'
+      imageIndex:
+        description: '已知索引时直接指定（0 = 按 edition 名称匹配）'
+        default: '0'
+      language:
+        description: '介质语言，用于产物命名与应答文件的 locale'
+        default: 'English'
+      preset:
+        description: 'presets/ 下的 preset 名（不带 .yaml）'
+        default: 'ltsc'
+      runner:
+        description: 'Runner 标签'
+        default: 'windows-2025'
+      adminUser:
+        description: '无人值守安装创建的本地管理员账号'
+        default: 'admin'
+      componentCleanup:
+        description: '服务完成后执行 /ResetBase（更小、更慢、不可回滚已安装更新）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  BUILD_ROOT: C:\winbuild
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'windows-2025' }}
+    timeout-minutes: 240
+
+    env:
+      WCB_EDITION: ${{ inputs.edition || 'Enterprise LTSC' }}
+      WCB_IMAGE_INDEX: ${{ inputs.imageIndex || '0' }}
+      WCB_LANGUAGE: ${{ inputs.language || 'English' }}
+      WCB_PRESET: ${{ inputs.preset || 'ltsc' }}
+      # source.json 里记录的版本标签。LTSC 2024 基于 24H2（build 26100），介质不随月度补丁重发。
+      WCB_RELEASE: LTSC2024
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 与 build-image.yml 同一条理由：30 GB 的门禁贴着 runner 每次镜像修版的余量，先回收再检查。
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          $before = [math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1)
+          Write-Host "C: $before GB free before cleanup"
+          $targets = @(
+            'C:\hostedtoolcache\windows'
+            'C:\Program Files\Android'
+            'C:\Program Files\Haskell'
+            'C:\Program Files\dotnet\sdk'
+            'C:\Program Files\Google\Chrome'
+          )
+          foreach ($path in $targets) {
+            if (-not (Test-Path -LiteralPath $path)) {
+              Write-Host "absent, skipped: $path"
+              continue
+            }
+            $mb = [math]::Round((Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue |
+              Measure-Object -Property Length -Sum).Sum / 1MB)
+            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "removed $path ($mb MB)"
+          }
+          $after = [math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1)
+          Write-Host "C: $after GB free after cleanup (reclaimed $([math]::Round($after - $before, 1)) GB)"
+
+      - name: Preflight
+        shell: pwsh
+        run: |
+          Install-Module powershell-yaml -RequiredVersion 0.4.7 -Scope CurrentUser -Force
+          ./scripts/00-preflight.ps1 -BuildRoot $env:BUILD_ROOT
+
+      # oscdimg 只随 ADK Deployment Tools 分发。choco 的 V2 feed 偶发 504（run 46306775323），
+      # 重试三次并当场确认 oscdimg 落地，别等到一小时后的打包阶段才发现。
+      - name: Install ADK deployment tools
+        shell: pwsh
+        run: |
+          $installed = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            choco install windows-adk-deploy -y --no-progress
+            if ($LASTEXITCODE -eq 0) {
+              $installed = $true
+              break
+            }
+            Write-Host "choco attempt $attempt failed (exit $LASTEXITCODE)"
+            if ($attempt -lt 3) { Start-Sleep -Seconds 30 }
+          }
+          if (-not $installed) { throw 'choco install windows-adk-deploy failed after 3 attempts' }
+          $oscdimg = Get-ChildItem -LiteralPath 'C:\Program Files (x86)\Windows Kits' -Recurse -Filter 'oscdimg.exe' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $oscdimg) { throw 'oscdimg.exe is missing, the ADK deployment tools did not install' }
+          Write-Host "oscdimg: $($oscdimg.FullName)"
+
+      # 固定 URL 必须有：这里没有 Fido 兜底，没配变量就直接失败，而不是悄悄去解析零售介质
+      # （那会得到一张没有 LTSC 版本的 Pro ISO，一路跑到 select edition 才报错）。
+      - name: Download pinned LTSC ISO
+        shell: pwsh
+        env:
+          LTSC_ISO_URL: ${{ vars.LTSC_ISO_URL }}
+          LTSC_ISO_SHA256: ${{ vars.LTSC_ISO_SHA256 }}
+        run: |
+          if (-not $env:LTSC_ISO_URL) {
+            throw 'repository variable LTSC_ISO_URL is not set: LTSC media is not on the Fido connector, so the source must be pinned'
+          }
+          if (-not $env:LTSC_ISO_SHA256) {
+            Write-Host '::warning::LTSC_ISO_SHA256 is not set; the downloaded ISO is not pinned to a known build'
+          }
+          $params = @{
+            BuildRoot       = $env:BUILD_ROOT
+            Version         = '11'
+            Release         = $env:WCB_RELEASE
+            Edition         = $env:WCB_EDITION
+            Language        = $env:WCB_LANGUAGE
+            SourceIsoUrl    = $env:LTSC_ISO_URL
+            SourceIsoSha256 = $env:LTSC_ISO_SHA256
+          }
+          ./scripts/01-fetch-source.ps1 @params
+
+      - name: Expand media
+        shell: pwsh
+        run: ./scripts/02-expand-media.ps1 -BuildRoot $env:BUILD_ROOT
+
+      # 提交镜像要在 install.wim 之外再写一份完整镜像，压着源 ISO 就不够（run 46299037655 的
+      # dism.exe /Commit 直接 exit 112 = ERROR_DISK_FULL）。介质树铺开后源 ISO 没有第二个读者。
+      - name: Reclaim source ISO
+        shell: pwsh
+        run: |
+          $iso = Join-Path $env:BUILD_ROOT 'source\windows.iso'
+          if (Test-Path -LiteralPath $iso) {
+            $mb = [math]::Round((Get-Item -LiteralPath $iso).Length / 1MB)
+            Remove-Item -LiteralPath $iso -Force
+            Write-Host "removed $iso ($mb MB)"
+          } else {
+            Write-Host "source ISO already gone"
+          }
+          Write-Host ("C: {0} GB free" -f [math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1))
+
+      # LTSC 的映像名里没有年份：批量许可介质是 "Windows 11 Enterprise LTSC"，评估中心那份
+      # 常写成 "Windows 11 Enterprise LTSC 2024"。匹配是结尾锚定的，所以默认的
+      # 'Enterprise LTSC' 只命中前者；换介质时把 edition 输入改成完整名，或者直接用 imageIndex。
+      - name: Select edition
+        shell: pwsh
+        run: |
+          $params = @{
+            BuildRoot = $env:BUILD_ROOT
+            Edition   = $env:WCB_EDITION
+          }
+          $index = [int]$env:WCB_IMAGE_INDEX
+          if ($index -gt 0) { $params.ImageIndex = $index }
+          ./scripts/03-select-edition.ps1 @params
+
+      # 语言包/输入法/手写识别不在 LTSC 介质里，也不在 WU 的按需功能通道之外。仓库变量
+      # FOD_ISO_URL 指向 24H2 的 "Languages and Optional Features" ISO；没配就跳过语言包并在
+      # 报告里写明原因，不让构建因为这个可选输入失败。
+      - name: Fetch language packs
+        if: ${{ vars.FOD_ISO_URL != '' }}
+        shell: pwsh
+        env:
+          FOD_ISO_URL: ${{ vars.FOD_ISO_URL }}
+          FOD_ISO_SHA256: ${{ vars.FOD_ISO_SHA256 }}
+        run: |
+          $params = @{
+            BuildRoot  = $env:BUILD_ROOT
+            PresetPath = (Join-Path $env:GITHUB_WORKSPACE "presets\$env:WCB_PRESET.yaml")
+            FodIsoUrl  = $env:FOD_ISO_URL
+          }
+          if ($env:FOD_ISO_SHA256) { $params.FodIsoSha256 = $env:FOD_ISO_SHA256 }
+          ./scripts/02b-fetch-fod.ps1 @params
+
+      - name: Service image
+        shell: pwsh
+        env:
+          FOD_ISO_URL: ${{ vars.FOD_ISO_URL }}
+        run: |
+          $params = @{
+            BuildRoot  = $env:BUILD_ROOT
+            PresetPath = (Join-Path $env:GITHUB_WORKSPACE "presets\$env:WCB_PRESET.yaml")
+          }
+          if ('${{ inputs.componentCleanup }}' -eq 'true') { $params.ComponentCleanup = $true }
+          if ($env:FOD_ISO_URL) {
+            $params.FodSource = (Join-Path $env:BUILD_ROOT 'fod')
+          } else {
+            $params.SkipLanguages = $true
+            Write-Host "::warning::FOD_ISO_URL is not set; language packs are skipped and the report says so"
+          }
+          ./scripts/04-service-image.ps1 @params
+
+      # 安装密钥与销售版不同。autounattend.xml 里的 VK7JG-NPHTM-C97JM-9MPGT-3V66T 是零售版的
+      # 通用安装密钥，它只用来选中版本；拿它去装 LTSC 介质，Setup 会说 "这个密钥不匹配任何
+      # 可用映像"。所以这里显式传一个：
+      #   变量为空（评估版介质，90 天试用的版本自带授权）→ 从应答文件里去掉 ProductKey 整段
+      #   变量为 LTSC 的 KMS 客户端密钥（批量许可介质）    → 替换成它，装机后自动激活
+      - name: Inject answer file
+        shell: pwsh
+        env:
+          ADMIN_PASSWORD: ${{ secrets.VM_ADMIN_PASSWORD }}
+          ADMIN_USER: ${{ inputs.adminUser || 'admin' }}
+          LTSC_PRODUCT_KEY: ${{ vars.LTSC_PRODUCT_KEY }}
+        run: |
+          if (-not $env:ADMIN_PASSWORD) { throw 'secret VM_ADMIN_PASSWORD is not set' }
+          $params = @{
+            BuildRoot     = $env:BUILD_ROOT
+            AdminUser     = $env:ADMIN_USER
+            AdminPassword = $env:ADMIN_PASSWORD
+          }
+          # 语言与 setup UI 语言跟随介质语言，两者不一致会让 OOBE 用错误区域设置收尾。
+          $locale = if ($env:WCB_LANGUAGE -match 'Chinese') { 'zh-CN' } else { 'en-US' }
+          $params.InputLocale = $locale
+          $params.UiLanguage = $locale
+          # 空字符串是"去掉密钥"，不是"用模板里的"——LTSC 介质上模板里那把零售密钥只会让
+          # Setup 报版本不匹配。05 用 $PSBoundParameters 区分"没传"与"传了空值"。
+          $params.ProductKey = $env:LTSC_PRODUCT_KEY
+          ./scripts/05-inject-unattend.ps1 @params
+
+      # 产物名不带空格：EDITION 是给人看的映像名（"Enterprise LTSC"），文件名里用固定标签。
+      - name: Pack ISO
+        shell: pwsh
+        run: |
+          $name = "Windows-EnterpriseLTSC2024-$($env:WCB_LANGUAGE)-$($env:WCB_PRESET).iso"
+          ./scripts/06-pack-iso.ps1 -BuildRoot $env:BUILD_ROOT -OutputName $name
+
+      # 物理机版本：同一份 install.wim，不带 autounattend.xml，所以 Setup 自己问分区和账号。
+      - name: Pack physical-machine ISO
+        shell: pwsh
+        run: |
+          $name = "Windows-EnterpriseLTSC2024-$($env:WCB_LANGUAGE)-$($env:WCB_PRESET)-physical.iso"
+          ./scripts/06-pack-iso.ps1 -BuildRoot $env:BUILD_ROOT -OutputName $name -Physical
+
+      - name: Verify
+        shell: pwsh
+        run: ./scripts/07-verify.ps1 -BuildRoot $env:BUILD_ROOT
+
+      # 一次构建留两份 8 GB 的 ISO，再切成两套 7z 卷；验证通过后 install.wim 不再需要，
+      # 先腾出空间再切卷，runner 的 30 GB 才放得下。
+      - name: Reclaim build inputs
+        if: success()
+        shell: pwsh
+        run: |
+          foreach ($path in @(
+            (Join-Path $env:BUILD_ROOT 'media'),
+            (Join-Path $env:BUILD_ROOT 'cache'),
+            (Join-Path $env:BUILD_ROOT 'source')
+          )) {
+            if (Test-Path -LiteralPath $path) {
+              $mb = [math]::Round((Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum / 1MB)
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+              Write-Host "removed $path ($mb MB)"
+            }
+          }
+          Write-Host "C: $([math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1)) GB free"
+
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-report-ltsc
+          path: |
+            ${{ env.BUILD_ROOT }}/report/
+            ${{ env.BUILD_ROOT }}/out/manifest.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      # tag 用固定的 ltsc2024 前缀，与每月 Pro 构建的 win11-<release>-… 分开：两者可以并存，
+      # 下载时不用先判断"哪个 release 是 LTSC"。
+      - name: Publish release
+        if: success()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $isos = @(Get-ChildItem (Join-Path $env:BUILD_ROOT 'out') -Filter *.iso)
+          if ($isos.Count -eq 0) { throw 'no ISO produced' }
+          Write-Host "ISOs: $(($isos | ForEach-Object Name) -join ', ')"
+
+          $partsDir = Join-Path $env:BUILD_ROOT 'parts'
+          New-Item -ItemType Directory -Path $partsDir -Force | Out-Null
+          foreach ($iso in $isos) {
+            & 'C:\Program Files\7-Zip\7z.exe' a -mx1 "-v1900m" (Join-Path $partsDir "$($iso.BaseName).iso.7z") $iso.FullName
+            if ($LASTEXITCODE -ne 0) { throw "volume split failed: $($iso.Name)" }
+            # 卷已经落盘，原 ISO 立刻删掉：同时留两份 ISO 和两套卷超出 runner 的可用空间。
+            Remove-Item -LiteralPath $iso.FullName -Force
+          }
+
+          $tag = "win11-ltsc2024-$((Get-Date).ToString('yyyy.MM.dd')).$($GITHUB_RUN_NUMBER)"
+          $assets = @(Get-ChildItem $partsDir -File | ForEach-Object { $_.FullName })
+          $assets += (Join-Path $env:BUILD_ROOT 'out\manifest.json')
+          $assets += (Join-Path $env:BUILD_ROOT 'report\report.md')
+
+          gh release create $tag @assets --title "Windows 11 Enterprise LTSC 2024 ($((Get-Date).ToString('yyyy-MM-dd')))" --notes-file (Join-Path $env:BUILD_ROOT 'report\report.md')
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

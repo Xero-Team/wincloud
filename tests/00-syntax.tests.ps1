@@ -76,17 +76,23 @@ foreach ($section in @('winget', 'offline', 'features', 'firewall', 'fonts', 'po
 if ($failures.Count -eq 0) { Write-Host '  preset shape ok' }
 
 # ---- workflow wiring -----------------------------------------------------------------
-# Every script the workflow calls must exist; a renamed script otherwise fails only at runtime
-# on a Windows runner, which is the most expensive place to find out.
+# Every script a workflow calls must exist; a renamed script otherwise fails only at runtime
+# on a Windows runner, which is the most expensive place to find out. Both pipelines are checked:
+# the LTSC one drives the same scripts and would break the same way.
 $workflow = Get-Content -LiteralPath (Join-Path $repo '.github/workflows/build-image.yml') -Raw
-$referenced = [regex]::Matches($workflow, '\./scripts/([0-9A-Za-z\-]+\.ps1)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-foreach ($script in $referenced) {
-    if (-not (Test-Path -LiteralPath (Join-Path $repo "scripts/$script"))) {
-        Write-Host "  FAIL workflow references missing script: scripts/$script" -ForegroundColor Red
-        [void]$failures.Add("workflow:$script")
+$workflowFiles = @(Get-ChildItem -LiteralPath (Join-Path $repo '.github/workflows') -Filter '*.yml' | Sort-Object Name)
+foreach ($file in $workflowFiles) {
+    $text = Get-Content -LiteralPath $file.FullName -Raw
+    $calls = [regex]::Matches($text, '\./scripts/([0-9A-Za-z\-]+\.ps1)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+    foreach ($script in $calls) {
+        if (-not (Test-Path -LiteralPath (Join-Path $repo "scripts/$script"))) {
+            Write-Host "  FAIL $($file.Name) references missing script: scripts/$script" -ForegroundColor Red
+            [void]$failures.Add("workflow:$($file.Name):$script")
+        }
     }
+    Write-Host "  $($file.Name) references: $($calls -join ', ')"
 }
-Write-Host "workflow references: $($referenced -join ', ')"
+$referenced = [regex]::Matches($workflow, '\./scripts/([0-9A-Za-z\-]+\.ps1)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 
 # ---- answer file template -------------------------------------------------------------
 # Both of these were found by actually booting the ISO in a VM, not by the pipeline: Setup

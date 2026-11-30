@@ -71,7 +71,16 @@ if (Test-Path -LiteralPath $unattendPath) {
     # Without a product key Setup stops on the "Product key" page and waits for input, which is
     # exactly what the dockurr boot test hit. The key only selects the edition here; it does not
     # activate anything.
-    Add-Check -Name 'product key present (Setup would otherwise prompt)' -Passed ($raw -match '<ProductKey>')
+    # 05 records which of the three modes it used. 'none' is the LTSC evaluation media path: the
+    # template key is a retail one and Setup rejects it against an LTSC image, so the whole element
+    # is dropped and Setup installs the edition the media carries. Probed before it is read, because
+    # a report from a build before this field existed has no such property under strict mode.
+    $productKeyMode = if (@($unattend.PSObject.Properties.Name) -contains 'productKey') { [string]$unattend.productKey } else { 'template' }
+    if ($productKeyMode -eq 'none') {
+        Add-Check -Name 'answer file carries no product key (evaluation media)' -Passed (-not ($raw -match '<ProductKey>'))
+    } else {
+        Add-Check -Name 'product key present (Setup would otherwise prompt)' -Passed ($raw -match '<ProductKey>')
+    }
 }
 
 Write-Step 'Mounted image assertions'

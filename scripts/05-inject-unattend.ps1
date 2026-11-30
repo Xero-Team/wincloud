@@ -18,7 +18,12 @@ param(
     [Parameter(Mandatory)][string]$AdminPassword,
     [string]$InputLocale = 'en-US',
     [string]$UiLanguage = 'en-US',
-    [string]$ComputerName = '*'
+    [string]$ComputerName = '*',
+    # 安装密钥。不传 = 用模板里的那把（零售多版本介质的通用密钥）；传空串 = 把 ProductKey
+    # 整段去掉；传值 = 替换成它。模板里那把只用来选中版本，它绑定零售版的版本集合——
+    # 拿它去装 LTSC 介质，Setup 会报"这个密钥不匹配任何可用映像"，所以 LTSC 的流水线
+    # 显式传值（批量许可介质用 KMS 客户端密钥）或传空（评估版介质自带授权）。
+    [AllowEmptyString()][string]$ProductKey
 )
 
 Set-StrictMode -Version Latest
@@ -62,6 +67,24 @@ if ($content -match '\{\{[A-Z_]+\}\}') {
     throw "unresolved token left in answer file: $($Matches[0])"
 }
 
+# $PSBoundParameters distinguishes "the caller said nothing" (keep the template key) from
+# "the caller passed an empty string" (this media takes no key at all).
+$productKeyMode = 'template'
+if ($PSBoundParameters.ContainsKey('ProductKey')) {
+    if ([string]::IsNullOrWhiteSpace($ProductKey)) {
+        if ($content -notmatch '<ProductKey>') { throw 'template has no ProductKey element to remove' }
+        $content = [regex]::Replace($content, '(?s)\s*<ProductKey>.*?</ProductKey>', '')
+        $productKeyMode = 'none'
+    } else {
+        if ($content -notmatch '<ProductKey>') { throw 'template has no ProductKey element to replace' }
+        $content = [regex]::Replace(
+            $content,
+            '(?s)(<ProductKey>\s*<Key>)[^<]*(</Key>)',
+            { param($m) $m.Groups[1].Value + [System.Security.SecurityElement]::Escape($ProductKey) + $m.Groups[2].Value })
+        $productKeyMode = 'custom'
+    }
+}
+
 $destination = Join-Path $mediaDir 'autounattend.xml'
 Set-Content -LiteralPath $destination -Value $content -Encoding UTF8
 Write-Detail "written: $destination"
@@ -71,6 +94,8 @@ Write-JsonFile -Path (Join-Path $reportDir 'unattend.json') -InputObject ([pscus
     computerName = $ComputerName
     inputLocale  = $InputLocale
     uiLanguage   = $UiLanguage
+    # template / none / custom 只记录"有没有写、哪种来源"，密钥本身不进报告。
+    productKey   = $productKeyMode
     # The rendered file contains a password, so the manifest records its hash instead.
     sha256       = Get-Sha256 -Path $destination
     renderedAt   = (Get-Date).ToUniversalTime().ToString('o')
