@@ -170,4 +170,24 @@ if ($shellScript -notmatch 'Set-YaziFileOne \} catch') { throw 'Set-YaziFileOne 
 if ($shellScript -notmatch 'Test-YaziRequested') { throw 'the yazi step is not gated on yazi being installed' }
 Write-Host "yazi: YAZI_FILE_ONE -> Git usr\bin\file.exe, no PATH change"
 
+# ---- oh-my-posh profile target ---------------------------------------------------------
+# $PSHOME is the wrong file on both hosts this script can run under: first boot runs in Windows
+# PowerShell 5.1, whose all-users profile loads under the Restricted policy and only printed
+# "profile.ps1 cannot be loaded because running scripts is disabled" at every launch (measured on
+# 2026.11.30.21), while pwsh 7 never reads it - and pwsh 7's own AllUsersAllHosts sits inside the
+# MSIX package directory, where writes are denied. Assert the block goes to the per-user pwsh
+# profile and that a stale copy left by an older build is removed.
+# Comments may mention $PSHOME to explain why it is wrong; no code line may use it.
+$shellCode = (@($shellScript -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+if ($shellCode -match '\$PSHOME') {
+    throw 'Configure-Shell still targets $PSHOME, which errors out under 5.1 and is read-only for pwsh'
+}
+if ($shellScript -notmatch "GetFolderPath\('MyDocuments'\)") {
+    throw 'the oh-my-posh block is not written to the per-user Documents profile'
+}
+if ($shellScript -notmatch 'WindowsPowerShell\\v1\.0') {
+    throw 'the stale 5.1 all-users profile block is never cleaned up'
+}
+Write-Host 'oh-my-posh: per-user pwsh profile, stale 5.1 block removed'
+
 Write-Host "`nALL SHELL CHECKS PASSED"

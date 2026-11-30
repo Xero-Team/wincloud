@@ -251,9 +251,16 @@ uutils 的实现同样没有，所以装完 coreutils 后 `which git` 依然报"
 `C:\Program Files\wincloud\bin` 生成一个两行的 `which.cmd`（`@echo off` + `where %*`）并把这个目录
 追加到机器 PATH：对 `which` 这个问题来说 `where.exe` 就是同一个答案。
 
-**oh-my-posh** 写进 `$PSHOME\profile.ps1`（AllUsersAllHosts，所有用户所有宿主都生效）。块用
-`# >>> wincloud oh-my-posh >>>` 标记包围，重复执行只替换自己，不会叠加。里面有
-`[Environment]::UserInteractive` 守卫，非交互会话不会加载提示符。
+**oh-my-posh** 写进**当前用户**的 pwsh profile：`Documents\PowerShell\profile.ps1`。块用
+`# >>> wincloud oh-my-posh >>>` 标记包围，重复执行只会替换掉自己那块（文件里别人的内容保留），
+不会叠加。里面有 `[Environment]::UserInteractive` 守卫，非交互会话不会加载提示符。
+
+不写 `$PSHOME\profile.ps1` 是有实测依据的：首启跑在 Windows PowerShell 5.1 里，5.1 的
+AllUsersAllHosts 在 `Restricted` 策略下加载，每次开 Windows PowerShell 都先刷一行
+`profile.ps1 cannot be loaded because running scripts is disabled on this system`
+（2026.11.30.21 实测），而 pwsh 7 根本不读那个文件；pwsh 7 自己的 AllUsersAllHosts 又在 MSIX
+包目录里，写入被拒（实测 `Access to the path ... is denied`）。所以只有按用户的 profile 真的
+会加载。老镜像在 5.1 的那个文件里留下的同名块会被就地清掉，文件只剩这个块时直接删除。
 
 主题位置按打包方式不同而不同：MSI/zip 版会设 `POSH_THEMES_PATH`、主题就在二进制旁边，而 winget 现在
 装的是 MSIX 包，**不设任何环境变量**，主题在 `C:\Program Files\WindowsApps\ohmyposh.cli_*\themes` 里，

@@ -274,12 +274,20 @@ function Register-OhMyPosh {
         Write-ConfigLog "oh-my-posh theme '$themeName' not found, falling back to the built-in default"
     }
 
-    # AllUsersAllHosts profile: applies to every user and every host, which is what "system
-    # default prompt" means here. Existing content is preserved and the block is delimited so
-    # a re-run replaces it instead of stacking duplicates.
-    $profilePath = Join-Path $PSHOME 'profile.ps1'
+    # The prompt goes into the provisioning user's pwsh profile. $PSHOME is the wrong place on both
+    # hosts this script can run under: first boot runs in Windows PowerShell 5.1, whose all-users
+    # profile is loaded under the Restricted policy and only produced "running scripts is disabled"
+    # at every launch (measured on 2026.11.30.21), and pwsh 7 never reads that file. pwsh 7's own
+    # AllUsersAllHosts lives inside the MSIX package directory and rejects writes ("Access to the
+    # path ... is denied", measured), so the per-user profile is the only one that actually loads.
+    # The block stays delimited so a re-run replaces it instead of stacking duplicates.
+    $profilePath = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\profile.ps1'
     $begin = '# >>> wincloud oh-my-posh >>>'
     $end = '# <<< wincloud oh-my-posh <<<'
+    $profileDir = Split-Path -Parent $profilePath
+    if (-not (Test-Path -LiteralPath $profileDir)) {
+        New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+    }
     $existing = if (Test-Path -LiteralPath $profilePath) { Get-Content -LiteralPath $profilePath -Raw } else { '' }
     if ($existing -match [regex]::Escape($begin)) {
         $existing = [regex]::Replace($existing, "(?s)$([regex]::Escape($begin)).*?$([regex]::Escape($end))", '').TrimEnd() + "`r`n"
@@ -296,6 +304,24 @@ function Register-OhMyPosh {
     ) -join "`r`n"
     Set-Content -LiteralPath $profilePath -Value ($existing + $block + "`r`n") -Encoding utf8
     Write-ConfigLog "pwsh profile written: $profilePath"
+
+    # Older builds wrote the same block into the Windows PowerShell all-users profile. Strip it so a
+    # machine that already booted once stops printing the execution-policy error, and drop the file
+    # when nothing else was in it.
+    $legacyProfile = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\profile.ps1'
+    if (Test-Path -LiteralPath $legacyProfile) {
+        $legacy = Get-Content -LiteralPath $legacyProfile -Raw
+        if ($legacy -match [regex]::Escape($begin)) {
+            $stripped = [regex]::Replace($legacy, "(?s)$([regex]::Escape($begin)).*?$([regex]::Escape($end))", '').Trim()
+            if ([string]::IsNullOrWhiteSpace($stripped)) {
+                Remove-Item -LiteralPath $legacyProfile -Force
+                Write-ConfigLog "removed the stale block from $legacyProfile (nothing else was in the file)"
+            } else {
+                Set-Content -LiteralPath $legacyProfile -Value ($stripped + "`r`n") -Encoding utf8
+                Write-ConfigLog "removed the stale oh-my-posh block from $legacyProfile"
+            }
+        }
+    }
 
     # A Nerd Font is required for the glyphs in most themes; the font itself is installed
     # separately because it is a machine-wide binary payload, not a setting.
