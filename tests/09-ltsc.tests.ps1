@@ -39,8 +39,13 @@ foreach ($rule in $appxRules) {
     if (-not (Test-Key -Object $rule -Key 'reason')) { throw "ltsc appx rule has no reason: $($rule | ConvertTo-Json -Compress)" }
 }
 $selectors = @($appxRules | ForEach-Object { if (Test-Key -Object $_ -Key 'id') { [string]$_['id'] } else { [string]$_['match'] } })
-foreach ($expected in @('Microsoft.OutlookForWindows', 'Microsoft.SecHealthUI', 'Microsoft.MicrosoftEdge.Stable')) {
+foreach ($expected in @('Microsoft.OutlookForWindows', 'Microsoft.MicrosoftEdge.Stable')) {
     if ($selectors -notcontains $expected) { throw "ltsc preset lost its '$expected' rule" }
+}
+# SecHealthUI is policy-locked: DISM refuses it with 0x80073CFA offline and online, so a rule for
+# it is a build failure in waiting (2026-11-30 run 46495888092), not a size win.
+if ($selectors -contains 'Microsoft.SecHealthUI') {
+    throw 'ltsc preset lists Microsoft.SecHealthUI, which DISM refuses to remove (0x80073CFA)'
 }
 $notShipped = @(
     'Microsoft.WindowsStore', 'Microsoft.StorePurchaseApp', 'MicrosoftWindows.Client.WebExperience',
@@ -50,7 +55,7 @@ $notShipped = @(
 foreach ($stale in $notShipped) {
     if ($selectors -contains $stale) { throw "ltsc preset lists '$stale', which LTSC media does not ship: that rule is a permanent no-match" }
 }
-Write-Host 'appx rules: 3, all carried by LTSC, none of the consumer set'
+Write-Host 'appx rules: 2, all carried by LTSC, none of the consumer set, none policy-locked'
 
 # Edge stays in the image (the switch is off) because EdgeRemover runs at first logon.
 $edgeRule = @($appxRules | Where-Object { [string]$_['id'] -eq 'Microsoft.MicrosoftEdge.Stable' })[0]

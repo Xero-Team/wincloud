@@ -204,9 +204,12 @@ appx:
   # Clipchamp：62 MB 的视频编辑器，靠 Store 更新
   - id: Clipchamp.Clipchamp
     reason: 消费级视频编辑器，62 MB，随 Store 一起没有更新通路
-  # Windows 安全应用的 UI（SecHealthUI）：23 MB。Defender 已关，这个前端只剩一个空壳。
-  - id: Microsoft.SecHealthUI
-    reason: Defender 的前端界面，23 MB，安全服务关掉后无内容可显示
+  # Windows 安全应用的 UI（Microsoft.SecHealthUI）没有规则：DISM 的 Appx provider 拒绝移除它
+  # （hr 0x80073CFA，"policy prevents the removal of this package"），离线和在线都一样
+  # （Microsoft Q&A 2265263 与 tenforums 189356 的 dism.log 都是同一个 hr），2026-11-30 的
+  # 构建正是在这一条上把服务中的镜像整份丢掉的。它在镜像里无害：Defender 的服务与策略已在
+  # registry 段整体关掉，这个前端启动后只会显示"由组织管理"，删不掉就不删。
+  # Microsoft.XboxIdentityProvider 等三件套保留规则：它们不是 system app，DISM 可以移除。
   # Xbox 身份/联机三件套：XboxIdentityProvider 17.6 MB + Xbox.TCUI 8.3 MB + 语音转文字浮层 0.9 MB
   - id: Microsoft.XboxIdentityProvider
     reason: Xbox Live 登录桥，26 MB 一组，本机不跑 Xbox 生态

@@ -549,9 +549,20 @@ try {
             continue
         }
         foreach ($package in $hits) {
-            Remove-AppxProvisionedPackage -Path $mountDir -PackageName $package.PackageName | Out-Null
-            Add-Result $appxResults $selector 'removed' $package.PackageName
-            Write-Detail "removed: $($package.PackageName)"
+            # DISM's Appx provider refuses some packages by policy (0x80073CFA, "this app is part
+            # of Windows" / "policy prevents the removal of this package"), offline and online
+            # alike: Microsoft.SecHealthUI is the one this preset hit. Throwing here discards the
+            # whole mounted image ten minutes of removals in, so record the refusal and keep
+            # going - the report then names every package that refuses in one pass, and
+            # 07-verify turns any 'failed' appx record into a build failure.
+            try {
+                Remove-AppxProvisionedPackage -Path $mountDir -PackageName $package.PackageName -ErrorAction Stop | Out-Null
+                Add-Result $appxResults $selector 'removed' $package.PackageName
+                Write-Detail "removed: $($package.PackageName)"
+            } catch {
+                Add-Result $appxResults $selector 'failed' "$($package.PackageName): $($_.Exception.Message)"
+                Write-Note "failed: $($package.PackageName) - $($_.Exception.Message)"
+            }
         }
     }
 
@@ -990,7 +1001,7 @@ function Get-Count {
 }
 
 Write-Step 'Servicing summary'
-Write-Detail "appx:       removed=$(Get-Count $appxResults 'removed') skipped=$(Get-Count $appxResults 'skipped') no-match=$(Get-Count $appxResults 'no-match')"
+Write-Detail "appx:       removed=$(Get-Count $appxResults 'removed') skipped=$(Get-Count $appxResults 'skipped') no-match=$(Get-Count $appxResults 'no-match') failed=$(Get-Count $appxResults 'failed')"
 Write-Detail "features:   changed=$(Get-Count $featureResults 'disabled') skipped=$(Get-Count $featureResults 'skipped') no-match=$(Get-Count $featureResults 'no-match')"
 Write-Detail "capability: removed=$(Get-Count $capabilityResults 'removed') no-match=$(Get-Count $capabilityResults 'no-match')"
 Write-Detail "languages:  installed=$(Get-Count $languageResults 'installed') unchanged=$(Get-Count $languageResults 'unchanged') skipped=$(Get-Count $languageResults 'skipped') failed=$(Get-Count $languageResults 'failed')"

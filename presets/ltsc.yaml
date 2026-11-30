@@ -175,10 +175,10 @@ appx:
   - id: Microsoft.OutlookForWindows
     reason: 在线邮件客户端；LTSC 没有它的更新通道，装在这台机器上只会停在出厂版本
 
-  # Windows 安全的界面（SecHealthUI）。Defender 在本 preset 里整体关掉（registry 段的
-  # keep-defender 反向规则），这个前端只剩一个空壳。
-  - id: Microsoft.SecHealthUI
-    reason: Defender 的前端界面，安全服务关掉后无内容可显示
+  # Windows 安全的界面（Microsoft.SecHealthUI）没有规则：DISM 的 Appx provider 拒绝移除它
+  # （hr 0x80073CFA，"policy prevents the removal of this package"），离线与在线都一样。
+  # Defender 在本 preset 里整体关掉（registry 段的 keep-defender 反向规则），这个前端留在
+  # 镜像里无害，启动后只会显示"由组织管理"。
 
   # Edge 本体由首启的 provision.edge（EdgeRemover）卸载，这里只管它作为 appx 的存在。
   # LTSC 2024 随介质带 Edge，默认保留：关掉这条的代价是部分系统组件回退到 WebView2/IE

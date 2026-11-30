@@ -95,6 +95,12 @@ try {
         $still = @($provisioned | Where-Object { $_.DisplayName -like $selector })
         Add-Check -Name "appx removed: $selector" -Passed ($still.Count -eq 0) -Detail (($still | ForEach-Object DisplayName) -join ', ')
     }
+    # A removal DISM refused is a deviation from the preset, not a warning: the package is still
+    # in the image. 04 records it (instead of discarding the mounted image) so this check can name
+    # every one of them in a single build.
+    $appxFailed = @($service.appx | Where-Object { $_.status -eq 'failed' })
+    Add-Check -Name 'no appx removal failed' -Passed ($appxFailed.Count -eq 0) `
+        -Detail (($appxFailed | ForEach-Object { "$($_.rule): $($_.detail)" }) -join '; ')
 
     $payloadDir = Join-Path $verifyDir 'Windows\Setup\Provision'
     Add-Check -Name 'FirstBoot.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'FirstBoot.ps1'))
@@ -367,6 +373,9 @@ if ($hasPhysical) {
 [void]$report.Add("| install.wim after | $([math]::Round($finalWimBytes / 1MB, 1)) MB ($deltaMb MB removed) |")
 [void]$report.Add("| pruned from media | $(@($service.pruned | Where-Object { $_.status -eq 'removed' }).Count) path(s) |")
 [void]$report.Add("| appx removed | $($appxRemoved.Count) |")
+if ($appxFailed.Count -gt 0) {
+    [void]$report.Add("| appx removal failed | $($appxFailed.Count) |")
+}
 [void]$report.Add("| capabilities removed | $($capRemoved.Count) |")
 [void]$report.Add("| language packs installed | $(@($languageRecords | Where-Object { $_.status -eq 'installed' }).Count) |")
 [void]$report.Add("| registry values set | $($regSet.Count) |")
@@ -395,6 +404,16 @@ foreach ($entry in @($appxNoMatch) + @($capNoMatch)) {
 [void]$report.Add('')
 foreach ($entry in $appxSkipped) {
     [void]$report.Add("- $($entry.rule) — $($entry.detail)")
+}
+if ($appxFailed.Count -gt 0) {
+    [void]$report.Add('')
+    [void]$report.Add('## Removals DISM refused')
+    [void]$report.Add('')
+    [void]$report.Add('The preset asked for these and the image still carries them:')
+    [void]$report.Add('')
+    foreach ($entry in $appxFailed) {
+        [void]$report.Add("- $($entry.rule) — $($entry.detail)")
+    }
 }
 [void]$report.Add('')
 [void]$report.Add('## Registry values')
