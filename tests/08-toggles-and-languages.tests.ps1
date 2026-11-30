@@ -14,10 +14,29 @@ $preset = Read-Preset -Path (Join-Path $repo 'presets/pro.yaml')
 $resolved = New-ToggleResolution -Preset $preset
 Write-Host "switches: $($resolved.items.Count)  steps: $($resolved.steps.Count)  active: $($resolved.active -join ', ')"
 if ($resolved.items.Count -lt 100) { throw "expected every preset rule to be switchable, got $($resolved.items.Count)" }
-foreach ($section in @('appx', 'features', 'capabilities', 'registry', 'path', 'winget', 'commands')) {
+foreach ($section in @('appx', 'features', 'capabilities', 'registry', 'path', 'winget', 'commands', 'tasks')) {
     $count = @($resolved.items | Where-Object { $_.section -eq $section }).Count
     Write-Host ("  {0,-14} {1}" -f $section, $count)
     if ($count -eq 0) { throw "no switchable rule in section $section" }
+}
+
+# Scheduled tasks are addressed by full path so Disable-ScheduledTask never has to guess a folder.
+foreach ($task in @($preset['provision']['tasks'])) {
+    if ([string]$task -notmatch '^\\[^\\]+(\\[^\\]+)*$') { throw "scheduled task '$task' is not a rooted task path" }
+}
+Write-Host "tasks: $(@($preset['provision']['tasks']).Count) first-boot disables"
+
+# Two task paths came from memory in earlier rounds. The stock SOFTWARE hive's
+# Schedule\TaskCache\Tree disagrees: there is no PcaPatchDbTask (the shim-db merge task is
+# SdbinstMergeDbTask) and no CloudRestoreTask (cloud restore is Backup + Restore). Lock the
+# corrected names so the wrong pair cannot come back.
+$taskPaths = @($preset['provision']['tasks'])
+foreach ($expected in @('\Microsoft\Windows\Application Experience\SdbinstMergeDbTask',
+        '\Microsoft\Windows\CloudRestore\Backup', '\Microsoft\Windows\CloudRestore\Restore')) {
+    if ($taskPaths -notcontains $expected) { throw "expected task '$expected' to be disabled at first boot" }
+}
+foreach ($stale in @('\Microsoft\Windows\Application Experience\PcaPatchDbTask', '\Microsoft\Windows\CloudRestore\CloudRestoreTask')) {
+    if ($taskPaths -contains $stale) { throw "task '$stale' does not exist in this image and must not be listed" }
 }
 
 # The rule's own enabled flag has to be the baseline, otherwise a combo silently overrides a
@@ -151,6 +170,36 @@ $badLevel = $false
 try { [void](Get-ToggleMatches -Items $resolved.items -Selector 'risk:rsky') } catch { $badLevel = $true }
 if (-not $badLevel) { throw 'an unknown risk selector level was accepted' }
 Write-Host "risk: $($riskMatches.Count) opt-in rules selected by risk:risky, unknown levels rejected"
+
+# ---- the balanced family carries the same two invariants ----------------------------
+# `dsb-*` is "a feature stops working": selected by risk:balanced through the deekos-balanced group,
+# not by an id list. The id range and the declared level must agree, exactly like drisk-*/risky,
+# otherwise a rule added with one of them silently falls out of the group that names it.
+$balancedRules = @($resolved.items | Where-Object { $_.risk -eq 'balanced' })
+$balancedById = @($resolved.items | Where-Object { $_.id -like 'dsb-*' })
+Write-Host "risk: balanced=$($balancedRules.Count) dsb-ids=$($balancedById.Count)"
+if ($balancedRules.Count -eq 0) { throw 'no rule declares risk: balanced' }
+if ($balancedRules.Count -ne $balancedById.Count) {
+    throw "risk:balanced selects $($balancedRules.Count) rules but $($balancedById.Count) carry a dsb- id"
+}
+foreach ($item in $balancedById) {
+    if ($item.risk -ne 'balanced') { throw "$($item.id) is in the balanced id range but does not declare risk: balanced" }
+}
+foreach ($item in $balancedRules) {
+    if (-not $item.explicit -or $item.enabled) {
+        throw "$($item.selector) declares risk: balanced but is not explicitly enabled:false"
+    }
+}
+# vm-dev is the default product: a balanced rule reaching it would silently remove a feature
+# everyone else expects to work.
+foreach ($item in $balancedRules) {
+    if (Test-ToggleEnabled -Resolution $resolved -Section $item.section -Item $item.rule) {
+        throw "the default profile enables $($item.selector), which stops a feature"
+    }
+    if (-not (Test-ToggleEnabled -Resolution $maxResolved -Section $item.section -Item $item.rule)) {
+        throw "vm-dev-max does not enable $($item.selector) through the risk:balanced group"
+    }
+}
 
 # A typo in a rule's own risk would leave it outside every risk-based group with no error at all,
 # which is the same silent failure the selector check exists to prevent.

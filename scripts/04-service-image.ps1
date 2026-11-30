@@ -506,9 +506,12 @@ $provisionConfig = [pscustomobject]@{
     commands = @(if ($provision -and (Test-Key -Object $provision -Key 'commands')) {
             @($provision['commands'] | Where-Object { Test-ToggleEnabled -Resolution $toggles -Section 'commands' -Item $_ })
         } else { @() })
+    tasks    = @(if ($provision -and (Test-Key -Object $provision -Key 'tasks')) {
+            @($provision['tasks'] | Where-Object { Test-ToggleEnabled -Resolution $toggles -Section 'tasks' -Item $_ })
+        } else { @() })
 }
 Write-JsonFile -Path (Join-Path $stagingDir 'provision.json') -InputObject $provisionConfig
-Write-Detail "provision.json: winget=$($provisionConfig.winget.Count) offline=$($offlineEntries.Count) fonts=$($fontRecords.Count) features=$($provisionConfig.features.Count) commands=$($provisionConfig.commands.Count)"
+Write-Detail "provision.json: winget=$($provisionConfig.winget.Count) offline=$($offlineEntries.Count) fonts=$($fontRecords.Count) features=$($provisionConfig.features.Count) commands=$($provisionConfig.commands.Count) tasks=$($provisionConfig.tasks.Count)"
 
 Write-Step "Mounting $wimPath"
 $mounted = $false

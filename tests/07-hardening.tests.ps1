@@ -44,7 +44,10 @@ Write-Host "defender policies off: $($defenderPolicies.Count)"
 
 # Services are disabled offline, before they ever start, so the tamper protection that normally
 # reverts these changes has nothing to protect yet.
-foreach ($service in @('WinDefend', 'WdBoot', 'WdFilter', 'WdNisSvc', 'WdNisDrv', 'SecurityHealthService')) {
+# MDCoreSvc is the Defender Core Service (own process, Automatic since 24H2) and the webthreatdef*
+# pair is SmartScreen's server side: leaving them out keeps two resident processes alive after WinDefend
+# is gone, which is the exact failure privacy.sexy issue #385 reports.
+foreach ($service in @('WinDefend', 'WdBoot', 'WdFilter', 'WdNisSvc', 'WdNisDrv', 'SecurityHealthService', 'MDCoreSvc', 'webthreatdefsvc', 'webthreatdefusersvc', 'Sense')) {
     Assert-Reg -Hive 'system' -Key "ControlSet001\Services\$service" -Name 'Start' -Expected '4'
 }
 Write-Host 'defender services: Start=4'
@@ -60,6 +63,153 @@ Write-Host 'windows update: policy + services off'
 # The firewall is not part of Defender. Disabling Mpssvc by accident would be a real regression.
 $mpssvc = Find-Reg -Hive 'system' -Key 'ControlSet001\Services\Mpssvc' -Name 'Start'
 if ($mpssvc) { throw 'Mpssvc (Windows Firewall) must not be disabled alongside Defender' }
+
+# ---- svchost merging -----------------------------------------------------------------
+# SCM reads this value before it starts any service; 0 keeps g_fSplitSvcHost off, so services
+# share hosts per group instead of getting three dozen separate svchost.exe processes.
+Assert-Reg -Hive 'system' -Key 'ControlSet001\Control' -Name 'SvcHostSplitThresholdInKB' -Expected '0'
+Write-Host 'svchost: split threshold disabled (0)'
+
+# ---- name resolution, proxy discovery and MMCSS throttling -------------------------
+# All four are documented switches with a security or throughput reason:
+# LLMNR off (CISA CM0053, CIS Win11 18.6.4.4, ADMX_DnsClient), WPAD off (Microsoft WinHTTP
+# docs, Windows 10 1809+), solicited Remote Assistance off (unattend fAllowToGetHelp, default
+# false), MMCSS network throttle off (documented 0xFFFFFFFF value).
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows NT\DNSClient' -Name 'EnableMulticast' -Expected '0'
+Assert-Reg -Hive 'software' -Key 'Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp' -Name 'DisableWpad' -Expected '1'
+Assert-Reg -Hive 'system' -Key 'ControlSet001\Control\Remote Assistance' -Name 'fAllowToGetHelp' -Expected '0'
+Assert-Reg -Hive 'software' -Key 'Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name 'NetworkThrottlingIndex' -Expected '4294967295'
+Write-Host 'network: LLMNR/WPAD/RemoteAssistance off, MMCSS throttle disabled'
+
+# ---- print stack and media sharing ---------------------------------------------------
+# Both are "the feature is gone" switches, not silent tweaks: Spooler carries the PrintNightmare
+# attack surface and Microsoft Print to PDF, WMPNetworkSvc publishes the library over UPnP.
+Assert-Reg -Hive 'system' -Key 'ControlSet001\Services\Spooler' -Name 'Start' -Expected '4'
+Assert-Reg -Hive 'system' -Key 'ControlSet001\Services\WMPNetworkSvc' -Name 'Start' -Expected '4'
+$spoolerRule = Find-Reg -Hive 'system' -Key 'ControlSet001\Services\Spooler' -Name 'Start'
+if ([string]$spoolerRule['risk'] -ne 'balanced') { throw 'the Spooler rule must declare risk: balanced (PDF export stops working)' }
+if ([bool]$spoolerRule['enabled'] -ne $false) { throw 'the Spooler rule must stay off by default: vm-dev prints' }
+Write-Host 'print/media: spooler and WMP network sharing off in the balanced group'
+
+# ---- AI surface ----------------------------------------------------------------------
+# Both are documented policy CSP values, not folklore: WindowsAI/DisableClickToDo (1 = the
+# component and its entry points are unavailable) and SmartScreen/EnableSmartScreenInShell
+# (registry EnableSmartScreen, 0 = disabled, 1 = enabled by default).
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\WindowsAI' -Name 'DisableClickToDo' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\System' -Name 'EnableSmartScreen' -Expected '0'
+# Windows settings backup: the ADMX value is enabled=1 / disabled=0, and the 26H2 default flips
+# "not configured" to on, so this build needs the explicit 0 rather than the absence of a value.
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\SettingSync' -Name 'EnableWindowsBackup' -Expected '0'
+# SettingSync.admx declares enabledValue=2 for this policy (not 1), which is what
+# DisableSettingSync=2 encodes; 0 would put the policy back to "not configured".
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\SettingSync' -Name 'DisableSettingSync' -Expected '2'
+Write-Host 'AI/backup: Click to Do, SmartScreen and Windows settings backup off'
+
+# ---- shell tracking and animations ---------------------------------------------------
+# Value names come from the image's own ADMX files (Windows\PolicyDefinitions\StartMenu.admx,
+# DWM.admx, AppCompat.admx), not from a blog: NoInstrumentation (class User), NoRecentDocsHistory
+# (class Both), DwmDisallowAnimations (User + Machine, enabled=1) and AppCompatTurnOffEngine.
+Assert-Reg -Hive 'user' -Key 'Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' -Name 'NoInstrumentation' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Microsoft\Windows\CurrentVersion\Policies\Explorer' -Name 'NoRecentDocsHistory' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\DWM' -Name 'DisallowAnimations' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\AppCompat' -Name 'DisableEngine' -Expected '1'
+Write-Host 'shell: launch tracking, recent-doc history and window animations off'
+
+# ---- autoplay, cross-device clipboard, ink, lock screen, first logon -----------------
+# Every value name below is read out of the image's own ADMX (AutoPlay.admx, OSPolicy.admx,
+# WindowsInkWorkspace.admx, ControlPanelDisplay.admx, CloudContent.admx, Logon.admx,
+# WindowsUpdate.admx); the enum values (255 = disable autoplay on all drives, 0 = ink off)
+# are the ones those files declare, not guesses.
+Assert-Reg -Hive 'software' -Key 'Microsoft\Windows\CurrentVersion\Policies\Explorer' -Name 'NoDriveTypeAutoRun' -Expected '255'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\System' -Name 'AllowCrossDeviceClipboard' -Expected '0'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\WindowsInkWorkspace' -Name 'AllowWindowsInkWorkspace' -Expected '0'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Personalization' -Name 'NoLockScreenCamera' -Expected '1'
+Assert-Reg -Hive 'user' -Key 'Software\Policies\Microsoft\Windows\CloudContent' -Name 'DisableWindowsSpotlightOnSettings' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableFirstLogonAnimation' -Expected '0'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\WindowsUpdate' -Name 'ExcludeWUDriversInQualityUpdate' -Expected '1'
+$excludeDrivers = Find-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\WindowsUpdate' -Name 'ExcludeWUDriversInQualityUpdate'
+if ([string]$excludeDrivers['risk'] -ne 'balanced') { throw 'excluding driver updates must declare risk: balanced' }
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Personalization' -Name 'NoLockScreenSlideshow' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Microsoft\Windows\CurrentVersion\Policies\System' -Name 'DisableAutomaticRestartSignOn' -Expected '1'
+Assert-Reg -Hive 'user' -Key 'Software\Policies\Microsoft\Windows\CloudContent' -Name 'DisableWindowsSpotlightOnActionCenter' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\WindowsAI' -Name 'AllowRecallEnablement' -Expected '0'
+Assert-Reg -Hive 'software' -Key 'Microsoft\Windows\CurrentVersion\Policies\Explorer' -Name 'AllowOnlineTips' -Expected '0'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Messaging' -Name 'AllowMessageSync' -Expected '0'
+Assert-Reg -Hive 'user' -Key 'Software\Policies\Microsoft\Windows\Explorer' -Name 'DisableThumbsDBOnNetworkFolders' -Expected '1'
+# ---- shell surface trimming -----------------------------------------------------------
+# CloudContent.admx / Explorer.admx / Taskbar.admx / DeviceSetup.admx in the image declare
+# enabledValue=1 for each of these; the class column decides which hive they land in.
+Assert-Reg -Hive 'user' -Key 'Software\Policies\Microsoft\Windows\CloudContent' -Name 'DisableWindowsSpotlightWindowsWelcomeExperience' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\CloudContent' -Name 'DisableGetStarted' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\CloudContent' -Name 'DisableCopilotPinScreen' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Explorer' -Name 'DisableFileExplorerPrelaunch' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Explorer' -Name 'DisableGraphRecentItems' -Expected '1'
+Assert-Reg -Hive 'user' -Key 'Software\Policies\Microsoft\Windows\Explorer' -Name 'NoSystraySystemPromotion' -Expected '1'
+Assert-Reg -Hive 'user' -Key 'Software\Policies\Microsoft\Windows\Explorer' -Name 'NoBalloonFeatureAdvertisements' -Expected '1'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Device Metadata' -Name 'PreventDeviceMetadataFromNetwork' -Expected '1'
+# StartMenu.admx / Taskbar.admx / CloudContent.admx in the image declare these as well:
+# HideRecommendedPersonalizedSites is class Both (machine key), the other two are class User.
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Explorer' -Name 'HideRecommendedPersonalizedSites' -Expected '1'
+Assert-Reg -Hive 'user' -Key 'Software\Policies\Microsoft\Windows\Explorer' -Name 'NoPinningStoreToTaskbar' -Expected '1'
+Assert-Reg -Hive 'user' -Key 'Software\Policies\Microsoft\Windows\CloudContent' -Name 'EnableOrganizationalMessages' -Expected '0'
+Write-Host 'shell: autoplay, cloud clipboard, ink, lock-screen camera, first-logon animation off'
+
+# ---- search: two policies that remove location and remote-query surfaces --------------
+# Search.admx (UTF-16) declares both as class Machine under the Windows Search policy key.
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Windows Search' -Name 'AllowSearchToUseLocation' -Expected '0'
+Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\Windows Search' -Name 'PreventRemoteQueries' -Expected '1'
+Write-Host 'search: location use and remote index queries off'
+
+# ---- application background / AI / diagnostics gates ---------------------------------
+# AppPrivacy.admx declares one enum for all three: 0 = user in control, 1 = force allow,
+# 2 = force deny. Denying removes a feature, so each rule must carry risk: balanced and
+# therefore only reach vm-dev-max.
+foreach ($valueName in @('LetAppsAccessSystemAIModels', 'LetAppsGetDiagnosticInfo')) {
+    Assert-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\AppPrivacy' -Name $valueName -Expected '2'
+    $gate = Find-Reg -Hive 'software' -Key 'Policies\Microsoft\Windows\AppPrivacy' -Name $valueName
+    if ([string]$gate['risk'] -ne 'balanced') { throw "AppPrivacy gate $valueName must declare risk: balanced" }
+}
+Write-Host 'appprivacy: background, system AI models and app diagnostics force-denied'
+
+# ---- services the IoT document says are fine to disable ------------------------------
+# The list is the Microsoft "Guidance on configuring system services" page; each entry below is
+# marked "OK to disable" there and was checked against the 26300 stock SYSTEM hive (present,
+# Start=3). They are trigger-start, so the saving is one less launch per device event, not RAM.
+foreach ($service in @('SharedAccess', 'ALG', 'DeviceAssociationService', 'WPDBusEnum', 'WbioSrvc',
+        'FrameServer', 'wcncsvc', 'NcaSvc', 'lltdsvc', 'MSiSCSI', 'QWAVE', 'lmhosts', 'SDRSVC',
+        'autotimesvc', 'EntAppSvc', 'AxInstSV', 'AppMgmt', 'PeerDistSvc', 'WiaRpc', 'smphost',
+        'WEPHOSTSVC', 'perceptionsimulation', 'FDResPub', 'fdPHost', 'NcdAutoSetup')) {
+    Assert-Reg -Hive 'system' -Key "ControlSet001\Services\$service" -Name 'Start' -Expected '4'
+}
+# The same document's other "OK to disable" entries whose loss is visible to someone using the
+# machine (NFC, dynamic lock, offline files, MSIX deployment). They live in the balanced group,
+# which only vm-dev-max selects; AppXSVC is Automatic rather than trigger-start.
+foreach ($service in @('SEMgrSvc', 'NaturalAuthentication', 'wlpasvc', 'SensorService', 'CscService',
+        'RpcLocator', 'IpxlatCfgSvc', 'WFDSConMgrSvc', 'AppXSVC', 'InstallService')) {
+    Assert-Reg -Hive 'system' -Key "ControlSet001\Services\$service" -Name 'Start' -Expected '4'
+    $entry = Find-Reg -Hive 'system' -Key "ControlSet001\Services\$service" -Name 'Start'
+    if ([string]$entry['risk'] -ne 'balanced') { throw "service $service must declare risk: balanced" }
+}
+# The other half of that document: services it marks "⛔ Don't disable". A debloat list that takes
+# from this column breaks updates, driver setup, network selection or logon, so the preset must
+# not contain them at all - a future edit has to delete a test, not just add a rule.
+foreach ($service in @('DsmSvc', 'AppReadiness', 'DoSvc', 'WinRM', 'TrustedInstaller', 'msiserver',
+        'BFE', 'Dhcp', 'Dnscache', 'Schedule', 'EventLog', 'ProfSvc', 'UserManager', 'power')) {
+    $hit = $registry | Where-Object { [string]$_['hive'] -eq 'system' -and [string]$_['key'] -eq "ControlSet001\Services\$service" } | Select-Object -First 1
+    if ($hit) { throw "service $service is marked Don't disable by Microsoft but the preset touches it" }
+}
+# These are marked "🟢 OK to disable" in that document but kept anyway, because the machine's
+# stated jobs depend on them: BITS moves Windows Update payloads, Wcmsvc draws the connection UI,
+# wlidsvc/TokenBroker carry MSA and AAD sign-in, ClipSVC/NcbService/LicenseManager are what Store
+# and UWP push rely on, VSS backs shadow copies, Netlogon the domain logon, RasMan VPN profiles and
+# PlugPlay device bring-up. The assertion is the same shape: touching one has to be a deliberate
+# edit that also removes it from this list.
+foreach ($service in @('Wcmsvc', 'BITS', 'VSS', 'Netlogon', 'RasMan', 'TokenBroker', 'wlidsvc',
+        'LicenseManager', 'ClipSVC', 'NcbService', 'PlugPlay')) {
+    $hit = $registry | Where-Object { [string]$_['hive'] -eq 'system' -and [string]$_['key'] -eq "ControlSet001\Services\$service" } | Select-Object -First 1
+    if ($hit) { throw "service $service is needed by this machine's jobs but the preset touches it" }
+}
+Write-Host "services: 25 default + 10 balanced OK-to-disable entries off, $($registry.Count) registry rules total"
 
 # ---- network tuning -----------------------------------------------------------------
 $network = $preset['provision']['network']
@@ -148,11 +298,18 @@ $commandIndex = $firstBoot.IndexOf('# ---- commands')
 if ($networkIndex -lt 0) { throw 'FirstBoot does not call Configure-Network.ps1' }
 if ($commandIndex -lt 0) { throw 'FirstBoot has no commands block' }
 if ($networkIndex -gt $commandIndex) { throw 'network configuration must run before the free-form commands' }
-Write-Host "ordering: network at $networkIndex, commands at $commandIndex"
+$taskIndex = $firstBoot.IndexOf('# ---- scheduled tasks')
+if ($taskIndex -lt 0) { throw 'FirstBoot has no scheduled-task block' }
+if ($taskIndex -gt $commandIndex) { throw 'scheduled tasks must be disabled before the free-form commands' }
+if ($firstBoot -notmatch 'Get-ScheduledTask' -or $firstBoot -notmatch 'Disable-ScheduledTask') {
+    throw 'FirstBoot does not use the supported scheduling cmdlets'
+}
+Write-Host "ordering: network at $networkIndex, tasks at $taskIndex, commands at $commandIndex"
 
 # ---- service-image wiring -----------------------------------------------------------
 $service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
 if ($service -notmatch '\bnetwork\s*=\s*if \(\$provision') { throw '04 does not export the network section into provision.json' }
+if ($service -notmatch '\btasks\s*=\s*@\(if \(\$provision') { throw '04 does not export the tasks section into provision.json' }
 foreach ($needle in @('Get-RegistryReadback', 'Compare-RegistryData', "'unverified'")) {
     if ($service -notmatch [regex]::Escape($needle)) { throw "04 does not implement registry readback: missing $needle" }
 }

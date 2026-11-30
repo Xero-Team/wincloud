@@ -28,7 +28,14 @@ $provisioned = @(
     [pscustomobject]@{ DisplayName = 'Microsoft.BingWeather'; PackageName = 'Microsoft.BingWeather_4.55.0.0_x64__8wekyb3d8bbwe' },
     [pscustomobject]@{ DisplayName = 'Microsoft.WindowsStore'; PackageName = 'Microsoft.WindowsStore_22210.1401.2.0_x64__8wekyb3d8bbwe' },
     [pscustomobject]@{ DisplayName = 'Microsoft.MicrosoftEdge.Stable'; PackageName = 'Microsoft.MicrosoftEdge.Stable_120.0.0.0_neutral__8wekyb3d8bbwe' },
-    [pscustomobject]@{ DisplayName = 'Microsoft.Paint'; PackageName = 'Microsoft.Paint_11.0.0.0_x64__8wekyb3d8bbwe' }
+    [pscustomobject]@{ DisplayName = 'Microsoft.Paint'; PackageName = 'Microsoft.Paint_11.0.0.0_x64__8wekyb3d8bbwe' },
+    [pscustomobject]@{ DisplayName = 'MicrosoftWindows.CrossDevice'; PackageName = 'MicrosoftWindows.CrossDevice_1.0.0.0_neutral__8wekyb3d8bbwe' },
+    [pscustomobject]@{ DisplayName = 'Microsoft.WindowsCamera'; PackageName = 'Microsoft.WindowsCamera_2025.2510.2.0_neutral_~_8wekyb3d8bbwe' },
+    [pscustomobject]@{ DisplayName = 'Microsoft.HEIFImageExtension'; PackageName = 'Microsoft.HEIFImageExtension_1.0.0.0_x64__8wekyb3d8bbwe' },
+    [pscustomobject]@{ DisplayName = 'Microsoft.HEVCVideoExtension'; PackageName = 'Microsoft.HEVCVideoExtension_2.0.0.0_x64__8wekyb3d8bbwe' },
+    [pscustomobject]@{ DisplayName = 'Microsoft.WebMediaExtensions'; PackageName = 'Microsoft.WebMediaExtensions_1.0.0.0_neutral__8wekyb3d8bbwe' },
+    [pscustomobject]@{ DisplayName = 'Microsoft.WindowsAppRuntime.1.8'; PackageName = 'Microsoft.WindowsAppRuntime.1.8_8000.1.0.0_x64__8wekyb3d8bbwe' },
+    [pscustomobject]@{ DisplayName = 'Microsoft.WindowsAppRuntime.2'; PackageName = 'Microsoft.WindowsAppRuntime.2_2000.1.0.0_x64__8wekyb3d8bbwe' }
 )
 
 $removed = @(); $skipped = @(); $noMatch = @()
@@ -51,6 +58,18 @@ if ($removed -notcontains 'Microsoft.BingNews') { throw 'wildcard rule failed to
 if ($removed -notcontains 'Microsoft.WindowsStore') { throw 'preset keeps the Store, which it should remove' }
 if ($removed -contains 'Microsoft.MicrosoftEdge.Stable') { throw 'disabled rule still removed Edge' }
 if ($removed -contains 'Microsoft.Paint') { throw 'preset removes Paint, which it should not' }
+# CrossDevice is dead weight now: Phone Link is gone and CDP* are off in the balanced group.
+if ($removed -notcontains 'MicrosoftWindows.CrossDevice') { throw 'preset should remove the CrossDevice backend' }
+# Camera, HEIF and the ACE shim source stay opt-in: flipping them off the list must not remove them.
+if ($removed -contains 'Microsoft.WindowsCamera') { throw 'Camera should stay installed by default (opt-in removal)' }
+if ($removed -contains 'Microsoft.HEIFImageExtension') { throw 'HEIF support should stay installed by default' }
+if ($removed -contains 'Microsoft.HEVCVideoExtension') { throw 'video codecs should stay installed by default' }
+# WebMediaExtensions does not contain "VideoExtension", so it has its own opt-in rule; and both
+# Windows App SDK runtimes are declared dependencies of apps the preset keeps (Paint -> 1.8,
+# Notepad/ScreenSketch -> 2), so they must never be removed by default.
+if ($removed -contains 'Microsoft.WebMediaExtensions') { throw 'Web media extensions should stay installed by default' }
+if ($removed -contains 'Microsoft.WindowsAppRuntime.1.8') { throw 'WindowsAppRuntime.1.8 backs Paint and must stay installed' }
+if ($removed -contains 'Microsoft.WindowsAppRuntime.2') { throw 'WindowsAppRuntime.2 backs Notepad/ScreenSketch and must stay installed' }
 
 # ---- registry grouping + type mapping ----------------------------------------------
 $types = @{}

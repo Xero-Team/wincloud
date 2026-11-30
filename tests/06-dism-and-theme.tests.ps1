@@ -24,12 +24,33 @@ Write-Host "removePaths: $($removePaths -join ', ')"
 foreach ($required in @('Windows\Web\Wallpaper', 'Windows\Web\4K', 'Windows\Web\Screen')) {
     if ($removePaths -notcontains $required) { throw "removePaths missing $required" }
 }
+# Defender's platform cache lives under ProgramData and is independent data, not a WinSxS projection:
+# measured 211.9 MB across 41 files in the 26300 media. Its binary directories are hard links into
+# WinSxS and stay, so keep-defender can still restore the feature.
+if ($removePaths -notcontains 'ProgramData\Microsoft\Windows Defender') {
+    throw 'removePaths missing the Defender data directory'
+}
+foreach ($hardLinked in @('Program Files\Windows Defender', 'Program Files\Windows Defender Advanced Threat Protection')) {
+    if ($removePaths -contains $hardLinked) {
+        throw "$hardLinked is a WinSxS projection: pruning it frees no WIM bytes and breaks keep-defender"
+    }
+}
 # WinRE must NOT be pruned from install.wim: Setup's Downlevel phase extracts winre.wim to build
 # SafeOS, and the ninth build died with exactly that failure (0x80070003). Removal moved to the
 # first-boot commands (reagentc /disable), so the image section must no longer carry the flag.
 if (Test-Key -Object $image -Key 'removeWinRE') { throw 'image.removeWinRE must not be set: pruning winre.wim breaks Setup (0x80070003)' }
 $provisionCommands = @($preset['provision']['commands'])
 if (-not ($provisionCommands | Where-Object { $_ -match '^reagentc\s+/disable' })) { throw 'provision.commands should disable WinRE at first boot' }
+# Reserved storage can only be switched off online: DISM documents /Set-ReservedStorageState as
+# "Only supported for online Windows images", so a mounted-image call would be rejected (Error 87).
+if (-not ($provisionCommands | Where-Object { $_ -match 'Set-ReservedStorageState\s+/State:Disabled' })) {
+    throw 'provision.commands should disable reserved storage; it cannot be done offline'
+}
+# Compact OS is the documented runtime switch (compact.exe /CompactOS:always) and is what actually
+# shrinks the guest footprint here; without it the size work stays at a few hundred MB.
+if (-not ($provisionCommands | Where-Object { $_ -match 'compact\.exe\s+/CompactOS:always' })) {
+    throw 'provision.commands should enable Compact OS; it is the only whole-image size lever left'
+}
 Write-Host "WinRE: not pruned at build time, disabled at first boot ($($provisionCommands.Count) commands)"
 
 # ---- theme registry -----------------------------------------------------------------

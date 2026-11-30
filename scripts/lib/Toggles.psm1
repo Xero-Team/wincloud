@@ -98,6 +98,7 @@ function Get-ToggleSelector {
         }
         'offline' { return "offline:$([string]$Item['name'])" }
         'commands' { return "command:$([string]$Item)" }
+        'tasks' { return "task:$([string]$Item)" }
         default { throw "Get-ToggleSelector does not know section '$Section'" }
     }
 }
@@ -152,7 +153,7 @@ function Get-ToggleItems {
     }
 
     $provision = Get-ToggleProperty -Object $Preset -Name 'provision'
-    foreach ($section in @('winget', 'offline', 'commands')) {
+    foreach ($section in @('winget', 'offline', 'commands', 'tasks')) {
         foreach ($rule in (Get-ToggleSection $provision $section)) {
             if ($null -eq $rule) { continue }
             & $add $section $rule

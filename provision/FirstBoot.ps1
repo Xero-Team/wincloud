@@ -396,6 +396,32 @@ if ((Test-Path -LiteralPath $networkScript) -and $config.network) {
     }
 }
 
+# ---- scheduled tasks ------------------------------------------------------------------
+# Offline edits of Windows\System32\Tasks would mean writing an undocumented binary format, and
+# deleting a task file makes Task Scheduler log an error every time anything enumerates the
+# folder. The supported path is the live cmdlet, and disabling is reversible with
+# Enable-ScheduledTask, so this stays a first-boot step rather than a build-time prune.
+# A name that this build does not ship is logged and skipped: task names move between releases,
+# and a hard failure here would mark an otherwise good machine as failed.
+foreach ($taskName in @($config.tasks)) {
+    if (-not $taskName) { continue }
+    $taskPath = Split-Path -Parent $taskName
+    $taskLeaf = Split-Path -Leaf $taskName
+    Write-ProvisionLog "disable task: $taskName"
+    $existing = Get-ScheduledTask -TaskPath $taskPath -TaskName $taskLeaf -ErrorAction SilentlyContinue
+    if (-not $existing) {
+        Write-ProvisionLog '  not present on this build, skipped'
+        continue
+    }
+    try {
+        Disable-ScheduledTask -InputObject $existing -ErrorAction Stop | Out-Null
+        Write-ProvisionLog '  disabled'
+    } catch {
+        Write-ProvisionLog "  disable failed: $($_.Exception.Message)"
+        [void]$failures.Add("task:$taskName")
+    }
+}
+
 # ---- commands ----------------------------------------------------------------------
 foreach ($command in @($config.commands)) {
     if (-not $command) { continue }
