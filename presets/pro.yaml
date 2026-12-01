@@ -221,13 +221,19 @@ appx:
   - id: MicrosoftCorporationII.QuickAssist
     reason: 远程协助前端，与 RDP/SSH 的用途重复
   # Dev Home 与 Power Automate Desktop：两套面向开发者的外壳
+  # firstBoot：Windows Update 会在首启装更新版 inbox app。Dev Home 从镜像里删掉的
+  # 0.100.128.0 被换成 0.2100.858.0 并重新注册（2026-12-01 那台实测），离线删包管不到这一步，
+  # 所以标记 firstBoot，由首启的 Remove-ReinstalledApps.ps1 再删一次。
   - id: Microsoft.Windows.DevHome
+    firstBoot: true
     reason: 开发首页面板，其功能（包管理、仓库）在本机由 winget 与 git 直接承担
   - id: Microsoft.PowerAutomateDesktop
     reason: 桌面自动化，1 MB 的壳 + 常驻登录项
   # 跨设备（手机连接的后端）：YourPhone 已删、CDPSvc/CDPUserSvc 在 balanced 组里关掉，
-  # 这个包只剩设置里的"移动设备"页和一个常驻服务。2.4 MB。
+  # 这个包只剩设置里的"移动设备"页和一个常驻服务。2.4 MB。同样被首启的 Windows Update
+  # 换成了 1.26102.73.0（镜像里删的是 1.26062.105.0），所以一并标 firstBoot。
   - match: 'MicrosoftWindows.CrossDevice*'
+    firstBoot: true
     reason: 手机连接的后端，宿主 appx 与 CDP 服务都已移除
   # 相机：摄像头能力在 ConsentStore 层对所有应用都是 Deny，Camera app 打开也是黑屏。
   # 22.6 MB，默认保留——如果要试摄像头/扫码，把它从 disable 列表里去掉即可。
@@ -2896,7 +2902,12 @@ provision:
     # 写明 "Only supported for online Windows images"，对挂载的离线镜像调用会被拒（Error 87）。
     # 所以放在首启，省下目标盘上约 7 GB（本仓库的 VM 底盘是 64 GB，这笔占比不小）。
     # 代价是装更新时没有这块缓冲，盘满的更新会失败——这也是 vm-dev 默认保留 Windows Update 的原因。
-    - 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'
+    # 首启第一分钟里 Windows Update 往往正在装补丁，这时 DISM 会以 0x800F0978 拒绝
+    # （"This operation is not supported when reserved storage is in use"，2026-12-01 那台实测），
+    # 而这是"忙"不是"坏"，所以按 45 秒退避重试 8 次；命令写成对象形式来带这两个字段。
+    - run: 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'
+      retries: 8
+      retryDelaySeconds: 45
     # WinRE 只能在装机后撤：构建期从 install.wim 删掉 winre.wim，Setup 的 SafeOS 阶段就提取
     # 不到它（0x80070003），安装直接失败。这里先停用恢复环境，再接管 ACL 删掉镜像文件，
     # 最终状态和原来"镜像里没有 WinRE"一致：没有重置此电脑、没有自动修复。

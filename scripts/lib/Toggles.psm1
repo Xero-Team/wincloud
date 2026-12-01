@@ -97,7 +97,12 @@ function Get-ToggleSelector {
             return "winget:$id"
         }
         'offline' { return "offline:$([string]$Item['name'])" }
-        'commands' { return "command:$([string]$Item)" }
+        'commands' {
+            # A command is either the text itself or an object carrying retry options; the selector
+            # stays the text so `command:*reagentc*` keeps matching either form.
+            $text = if ($Item -is [string]) { [string]$Item } else { [string]$Item['run'] }
+            return "command:$text"
+        }
         'tasks' { return "task:$([string]$Item)" }
         default { throw "Get-ToggleSelector does not know section '$Section'" }
     }

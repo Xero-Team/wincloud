@@ -71,7 +71,11 @@ provision:                            # 目标机首启执行（CI 不开机）
   offline: []                         # 空：安装全部走 winget
   commands:
     - 'powercfg /hibernate off'
-    - 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'   # 仅在线可用
+    # 命令可以是字符串，也可以是带重试的对象：首启时 Windows Update 可能正在收补丁，
+    # 这类“被占用”的失败重试即可，不该让整台机器停在 failure 上。
+    - run: 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'   # 仅在线可用
+      retries: 8
+      retryDelaySeconds: 45
     - 'reagentc /disable || exit /b 0'
     - 'netsh advfirewall firewall set rule group="remote desktop" new enable=Yes'
   tasks:                              # 首启禁用，可逆（Enable-ScheduledTask）
@@ -95,6 +99,17 @@ provision:                            # 目标机首启执行（CI 不开机）
 （构建时下载），要么给 `path`（仓库内已提交的文件，如 `payload/xxx.exe`）。`sha256` 可选：指向不可变
 发布（带日期的 tag）时钉住它；指向 `aka.ms` 这类滚动别名时不钉，构建会实测哈希并写进
 `manifest.json` 与 `report/service.json`。
+
+`commands` 每项可以是命令字符串，也可以是带重试字段的对象（`run` / `retries` / `retryDelaySeconds`）。
+重试不是"再试一次碰运气"，而是专门给"忙碌"导致的拒绝用：保留存储在首启关闭时，如果 Windows Update
+正在装补丁，DISM 会返回 `0x800F0978`（"This operation is not supported when reserved storage is in
+use"，2026-12-01 实测），这时等几十秒再调用就会成功。开关选择器仍按命令文本匹配，`command:*reagentc*`
+对两种写法都有效。
+
+appx 规则可以带 `firstBoot: true`。构建期删掉 provisioned 包并不约束 Windows Update：首启装更新版
+inbox app 时，已删的包会以更高版本回来并重新注册（实测 Dev Home 从 `0.100.128.0` 变成 `0.2100.858.0`，
+CrossDevice 从 `1.26062.105.0` 变成 `1.26102.73.0`）。标记后由 `provision/Remove-ReinstalledApps.ps1`
+在首启末尾按同一规则再删一次，只处理被标记的几条，不做全量扫描。
 
 `registry` 段支持四个 hive：`software`（`SYSTEM`→`SOFTWARE`）、`system`、`default`
 （`System32\config\DEFAULT`，服务账号用的 `HKEY_USERS\.DEFAULT`）和 `user`
@@ -565,7 +580,7 @@ OneDrive 在零售版里**不是 appx**：`Get-AppxPackage *OneDrive*` 为空，
 | 项 | 开启位置 | 得到的 | 失去的 | 回滚 |
 | --- | --- | --- | --- | --- |
 | WinRE 移除 | `provision.commands` 里的 `reagentc /disable`（首启执行） | 约 500 MB、更短的首次启动 | "重置此电脑"、自动修复、启动修复全部不可用 | 去掉那条 command 重建镜像。已装机器**无法**恢复，只能重装 |
-| 保留存储关闭 | `provision.commands` 里的 `DISM /Online /Set-ReservedStorageState /State:Disabled` | 目标盘上约 7 GB 的保留空间还给用户 | 更新下载没有预留缓冲，盘满时补丁会失败（所以 `windows-update-on` 默认保留） | 去掉那条 command，或在线执行 `DISM /Online /Set-ReservedStorageState /State:Enabled` |
+| 保留存储关闭 | `provision.commands` 里的 `DISM /Online /Set-ReservedStorageState /State:Disabled`（带 8×45 秒重试） | 目标盘上约 7 GB 的保留空间还给用户 | 更新下载没有预留缓冲，盘满时补丁会失败（所以 `windows-update-on` 默认保留） | 去掉那条 command，或在线执行 `DISM /Online /Set-ReservedStorageState /State:Enabled` |
 | Defender 关闭 | `registry` 段 8 条策略 + 9 个服务 `Start=4` + 删 `ProgramData\Microsoft\Windows Defender` | 实时扫描的 CPU/IO 开销归零，测试大型安装包快很多 | 没有实时防护、没有按访问扫描、没有云保护。**下载的测试样本可以直接执行** | 删掉那 18 条并重建；已装机器需要手工改回策略与服务并重启 |
 | VBS/HVCI 关闭（`vm-dev-max` 才有） | `drisk-vbs-off` / `drisk-hvci-off` / `drisk-lsacfg-off`，由 `deekos-risky` 打开 | 去掉 HVCI/HVPT 的嵌套虚拟化开销（独立基准约 5%，重 CPU 负载最高 17%）；宿主同时开 VBS 时 VMware Workstation 的嵌套虚拟化退化问题一并消失 | 失去内存完整性、凭据保护与内核级代码完整性；物理机被物理接触时少一层防线。`hypervisorlaunchtype` 不动，WSL2/Hyper-V 不受影响 | 把三条 `enabled` 改回 `false` 重建，或在已装机器上改回 `EnableVirtualizationBasedSecurity=1` / HVCI `Enabled=1` / `LsaCfgFlags=2` 后重启 |
 
@@ -817,6 +832,9 @@ preset 与 `pro.yaml` 的关系是"registry 与 provision 逐字相同，appx �
 - **移除 Edge 默认关闭。** Windows Update 有把它装回来的社区反馈（本仓库未验证），且会影响部分组件
   的默认浏览器行为。需要就去 preset 里打开。**WU 现在默认开着**，所以这个风险是实际存在的：
   被装回来后要重新跑一次 `Remove-Edge.ps1`。
+- **Windows Update 会把部分 inbox app 装回。** 构建期删 provisioned 包不约束 WU：首启实测
+  Dev Home 与 CrossDevice 以更高版本重新注册（preset 里这两条带 `firstBoot`，首启会再删一次），
+  但更高版本仍可能在后续登录里再次到达，没有受支持的"永久禁止重装"策略。
 - **没有 WinRE、没有实时防护。** 见上面「关掉 Defender 与 WinRE」那张表：出问题就重建镜像，
   不要指望机器自己修好。物理机版本只是拿掉了应答文件，镜像内容与虚拟机版完全相同。
 - **语言包要联网。** 那张"语言和可选功能"ISO 不在公开下载页，所以默认由首启脚本从
@@ -846,10 +864,11 @@ WINCLOUD_TEST_CACHE=/tmp pwsh -File tests/run-all.ps1
 | `03-shell-config` | JSONC 剥离器（Terminal 的 settings.json 带注释）、git 键名带点的取值、winget 顺序（字符串与对象两种条目）、CLI 工具集与 yazi 的 `YAZI_FILE_ONE` 接线（且不改 PATH） |
 | `04-fonts-and-access` | 字体字重选择、family 名、SSH/防火墙/sudo 配置、Edge 与 OneDrive 卸载顺序在 access 之前 |
 | `05-powertoys-and-memory` | PowerToys 开关分配与 DSC 载荷、分页文件公式在 4–64 GB 各档、RAMMap 的 machine scope 与阈值守卫 |
-| `06-dism-and-theme` | `image:` 段三个开关、四条 removePaths（含 Defender 数据目录）、空 REG_SZ 守卫、Compact OS 与保留存储这两条只能在线做的命令、`prune < optimize < commit` 顺序 |
+| `06-dism-and-theme` | `image:` 段三个开关、四条 removePaths（含 Defender 数据目录）、空 REG_SZ 守卫、Compact OS 与保留存储这两条只能在线做的命令（后者必须带重试）、被 WU 装回的 appx 规则带 `firstBoot` 且首启会再删、`prune < optimize < commit` 顺序 |
 | `07-hardening` | Defender 的 8+10 条注册表项（含 `MDCoreSvc`、`webthreatdef*`、`Sense`）与 WU 的 6 条、`SvcHostSplitThresholdInKB=0`、LLMNR/WPAD/远程协助/MMCSS 限流四个网络项、Spooler 与 WMP 网络共享、SmartScreen 三条 `risk:balanced` 规则、Click to Do 与 Windows 备份两条策略关闭、`NoInstrumentation`/`NoRecentDocsHistory`/`DisallowAnimations`/`DisableEngine`、`NoDriveTypeAutoRun`/`AllowCrossDeviceClipboard`/`AllowWindowsInkWorkspace`/`NoLockScreenCamera`/`DisableWindowsSpotlightOnSettings`/`EnableFirstLogonAnimation`/`ExcludeWUDriversInQualityUpdate`/`NoLockScreenSlideshow`/`DisableAutomaticRestartSignOn`/`DisableWindowsSpotlightOnActionCenter`/`AllowRecallEnablement`/`AllowOnlineTips`/`AllowMessageSync`/`DisableThumbsDBOnNetworkFolders`/`DisableSettingSync=2`/`DisableWindowsSpotlightWindowsWelcomeExperience`/`DisableGetStarted`/`DisableCopilotPinScreen`/`DisableFileExplorerPrelaunch`/`DisableGraphRecentItems`/`NoSystraySystemPromotion`/`NoBalloonFeatureAdvertisements`/`PreventDeviceMetadataFromNetwork`/`HideRecommendedPersonalizedSites`/`NoPinningStoreToTaskbar`/`EnableOrganizationalMessages=0`/`AllowSearchToUseLocation=0`/`PreventRemoteQueries=1`/`LetAppsAccessSystemAIModels=2`/`LetAppsGetDiagnosticInfo=2` 并各带 `risk: balanced` 断言、IoT 清单里 25 个 OK-to-disable 服务在默认组置 4、另外 10 个在 balanced 组置 4 并各自断言 `risk: balanced`，14 个 "Don't disable" 服务一条都不能出现，文档标可关但本机用途需要的 11 个（BITS/Wcmsvc/wlidsvc/TokenBroker/ClipSVC/NcbService/LicenseManager/VSS/Netlogon/RasMan/PlugPlay）同样不许动、防火墙未被误关、TCP 调优键与拒绝项、逐接口 NetBIOS 的键名前缀与回读、`ConsentStore` 九个能力在两条 hive 上都是 `Deny`、`Configure-Network` 的网络顺序、计划任务块在 `commands` 之前且走 `Disable-ScheduledTask`、注册表回读解析与比对的真实行为 |
 | `08-toggles-and-languages` | 每条规则都是开关（含首启计划任务）、组合与套餐的门控方向（含 `stock-like` 反向）、`risk:risky` 与 `drisk-*` 选中同一批规则、`risk:balanced` 与 `dsb-*` 选中同一批规则且默认关、风险等级写错会被拒绝、`gain`/`cost` 直达开关报告、写错的开关会被拒绝、重名开关会被拒绝、任务名必须是完整路径、语言段的 locale/能力模式、物理机 ISO 的不带应答文件与应答文件复位 |
 | `09-ltsc` | LTSC preset 与 `pro.yaml` 的 registry/provision/image/toggles/languages 逐字一致、appx 只列 LTSC 介质带着的两条（且不含消费级套件与 DISM 拒绝移除的 SecHealthUI）、没有 IE11 可选功能、开关解析器能解析整份 LTSC preset、LTSC workflow 用固定 URL 且不读 `SOURCE_ISO_URL`、没有定时构建、两条流水线共同的磁盘/ADK/双 ISO 约束、应答文件的三种密钥模式（模板值/替换/整段去掉） |
+| `10-reinstalled-apps` | 用桩（stub）替换 Appx cmdlet 跑真实的 `Remove-ReinstalledApps.ps1`：注册包与 provisioned 包都被删除、重复执行是 no-op、被占用的部署会重试后成功、始终删不掉时返回非零并写进日志 |
 
 `WINCLOUD_TEST_CACHE` 指向存有 `maple-nf.zip` 的目录时，会把 preset 里钉住的哈希与实际发布的资产比对；
 不给就跳过那一条，不会误报失败。

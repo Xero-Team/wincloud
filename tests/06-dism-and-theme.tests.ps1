@@ -40,15 +40,65 @@ foreach ($hardLinked in @('Program Files\Windows Defender', 'Program Files\Windo
 # first-boot commands (reagentc /disable), so the image section must no longer carry the flag.
 if (Test-Key -Object $image -Key 'removeWinRE') { throw 'image.removeWinRE must not be set: pruning winre.wim breaks Setup (0x80070003)' }
 $provisionCommands = @($preset['provision']['commands'])
-if (-not ($provisionCommands | Where-Object { $_ -match '^reagentc\s+/disable' })) { throw 'provision.commands should disable WinRE at first boot' }
+# A command entry is either the text or an object carrying retry options; the assertions below are
+# about what runs, so they look at the text either way.
+function Get-ProvisionCommandText {
+    param($Entry)
+    if ($Entry -is [string]) { return $Entry }
+    return [string]$Entry['run']
+}
+$provisionCommandText = @($provisionCommands | ForEach-Object { Get-ProvisionCommandText $_ })
+if (-not ($provisionCommandText | Where-Object { $_ -match '^reagentc\s+/disable' })) { throw 'provision.commands should disable WinRE at first boot' }
 # Reserved storage can only be switched off online: DISM documents /Set-ReservedStorageState as
 # "Only supported for online Windows images", so a mounted-image call would be rejected (Error 87).
-if (-not ($provisionCommands | Where-Object { $_ -match 'Set-ReservedStorageState\s+/State:Disabled' })) {
+# It also fails with 0x800F0978 while Windows Update is servicing at first logon (measured
+# 2026-12-01: "This operation is not supported when reserved storage is in use"), so the entry has
+# to carry retry options - one refusal must not leave the marker unwritten.
+$reservedStorage = @($provisionCommands | Where-Object { (Get-ProvisionCommandText $_) -match 'Set-ReservedStorageState\s+/State:Disabled' })
+if ($reservedStorage.Count -eq 0) {
     throw 'provision.commands should disable reserved storage; it cannot be done offline'
+}
+$reservedStorageEntry = $reservedStorage[0]
+if ($reservedStorageEntry -is [string]) {
+    throw 'reserved storage command must be an object with retries: a busy servicing stack refuses it (0x800F0978)'
+}
+if ([int]$reservedStorageEntry['retries'] -lt 2 -or [int]$reservedStorageEntry['retryDelaySeconds'] -lt 1) {
+    throw 'reserved storage command needs retries and retryDelaySeconds: the refusal is transient'
+}
+
+# Exercise the helpers that carry the retry options into the first-boot command loop. They are
+# extracted from FirstBoot.ps1 instead of re-implemented here, so the test binds to the shipped code.
+$firstBootAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $repo 'provision/FirstBoot.ps1'), [ref]$null, [ref]$null)
+$wantedHelpers = @('Get-CommandText', 'Get-CommandOption')
+$extractedHelpers = 0
+foreach ($fn in $firstBootAst.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wantedHelpers -contains $node.Name
+        }, $true)) {
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $extractedHelpers++
+}
+if ($extractedHelpers -ne $wantedHelpers.Count) {
+    throw "expected $($wantedHelpers.Count) command helpers in FirstBoot.ps1, got $extractedHelpers"
+}
+if ((Get-CommandText 'powercfg /hibernate off') -ne 'powercfg /hibernate off') {
+    throw 'a plain command entry must still run as its own text'
+}
+$retryEntry = [pscustomobject]@{
+    run               = 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'
+    retries           = 8
+    retryDelaySeconds = 45
+}
+if ((Get-CommandText $retryEntry) -ne $retryEntry.run) { throw 'object command text is not read from run' }
+if ((Get-CommandOption -Entry $retryEntry -Name 'retries' -Default 1) -ne 8) { throw 'retries is not read from the command entry' }
+if ((Get-CommandOption -Entry $retryEntry -Name 'retryDelaySeconds' -Default 0) -ne 45) { throw 'retryDelaySeconds is not read from the command entry' }
+if ((Get-CommandOption -Entry 'powercfg /hibernate off' -Name 'retries' -Default 1) -ne 1) {
+    throw 'a plain command must default to a single attempt'
 }
 # Compact OS is the documented runtime switch (compact.exe /CompactOS:always) and is what actually
 # shrinks the guest footprint here; without it the size work stays at a few hundred MB.
-if (-not ($provisionCommands | Where-Object { $_ -match 'compact\.exe\s+/CompactOS:always' })) {
+if (-not ($provisionCommandText | Where-Object { $_ -match 'compact\.exe\s+/CompactOS:always' })) {
     throw 'provision.commands should enable Compact OS; it is the only whole-image size lever left'
 }
 Write-Host "WinRE: not pruned at build time, disabled at first boot ($($provisionCommands.Count) commands)"
@@ -198,6 +248,41 @@ if ($oneDriveScript -notmatch 'Get-ChildItem -LiteralPath \$profileFolder') {
 Write-Host 'onedrive: pending deletes keep existing pairs and cover the residual directories'
 Write-Host 'onedrive: installers deleted at first boot (the mounted image cannot persist the ACL change)'
 Write-Host 'onedrive: policy pinned, removal at first boot'
+
+# ---- packages Windows Update re-installs ---------------------------------------------
+# Removing a provisioned package does not survive Windows Update: on the 2026-12-01 image DevHome
+# and the CrossDevice backend were back as 0.2100.858.0 and 1.26102.73.0, registered again, after
+# the build had removed 0.100.128.0 and 1.26062.105.0. Rules that returned get `firstBoot`, 04
+# carries them into provision.json as firstBootApps, and first boot re-applies them.
+$firstBootRules = @(@($preset['appx']) | Where-Object { (Test-Key -Object $_ -Key 'firstBoot') -and [bool]$_['firstBoot'] })
+$firstBootSelectors = @($firstBootRules | ForEach-Object {
+        if (Test-Key -Object $_ -Key 'id') { [string]$_['id'] } else { [string]$_['match'] }
+    })
+foreach ($expected in @('Microsoft.Windows.DevHome', 'MicrosoftWindows.CrossDevice*')) {
+    if ($firstBootSelectors -notcontains $expected) {
+        throw "appx rule '$expected' must carry firstBoot: Windows Update installs it again after the build"
+    }
+}
+$appsScriptPath = Join-Path $repo 'provision/Remove-ReinstalledApps.ps1'
+if (-not (Test-Path -LiteralPath $appsScriptPath)) {
+    throw 'provision/Remove-ReinstalledApps.ps1 is missing: nothing removes the re-installed packages'
+}
+$appsScript = Get-Content -LiteralPath $appsScriptPath -Raw
+foreach ($needle in @('Get-AppxPackage -AllUsers', 'Remove-AppxProvisionedPackage -Online', 'Remove-AppxPackage', 'firstBootApps')) {
+    if (-not $appsScript.Contains($needle)) {
+        throw "Remove-ReinstalledApps.ps1 lost $needle, so a re-installed package can survive"
+    }
+}
+if ($service -notmatch 'firstBootApps\s*=\s*@\(\$firstBootApps\)') {
+    throw '04 does not export the firstBoot appx rules into provision.json'
+}
+if ($firstBoot -notmatch 'Remove-ReinstalledApps\.ps1') {
+    throw 'FirstBoot never runs the re-installed appx pass'
+}
+if ($firstBoot -notmatch '\$config\.firstBootApps') {
+    throw 'FirstBoot does not gate the re-installed appx pass on provision.json firstBootApps'
+}
+Write-Host "re-installed appx: $($firstBootSelectors -join ', ') removed again at first boot"
 
 # The shipped bytes have to be a real PNG, otherwise the desktop silently stays on the fallback.
 $pngMatch = [regex]::Match($service, "\`$solidBlackPng\s*=\s*'([A-Za-z0-9+/=]+)'")

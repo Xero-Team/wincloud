@@ -46,6 +46,24 @@ function Get-WingetId {
     return [string]$Entry.id
 }
 
+# A command entry is either the command text or an object that adds retry options. Retrying exists
+# because some commands are refused while another component is busy rather than broken: DISM
+# refuses /Set-ReservedStorageState with 0x800F0978 while a servicing operation is running, and the
+# first logon is exactly when Windows Update installs its backlog.
+function Get-CommandText {
+    param($Entry)
+    if ($Entry -is [string]) { return $Entry }
+    return [string]$Entry.run
+}
+
+function Get-CommandOption {
+    param($Entry, [string]$Name, [int]$Default)
+    if ($Entry -is [string]) { return $Default }
+    $value = $Entry.$Name
+    if ($null -eq $value) { return $Default }
+    return [int]$value
+}
+
 function Resolve-Winget {
     $command = Get-Command winget.exe -ErrorAction SilentlyContinue
     if ($command) { return $command.Source }
@@ -423,18 +441,53 @@ foreach ($taskName in @($config.tasks)) {
 }
 
 # ---- commands ----------------------------------------------------------------------
-foreach ($command in @($config.commands)) {
-    if (-not $command) { continue }
-    Write-ProvisionLog "command: $command"
+foreach ($entry in @($config.commands)) {
+    if (-not $entry) { continue }
+    $command = Get-CommandText $entry
+    $attempts = [math]::Max(1, (Get-CommandOption -Entry $entry -Name 'retries' -Default 1))
+    $delay = [math]::Max(0, (Get-CommandOption -Entry $entry -Name 'retryDelaySeconds' -Default 0))
+
+    $succeeded = $false
+    for ($attempt = 1; $attempt -le $attempts -and -not $succeeded; $attempt++) {
+        if ($attempt -eq 1) {
+            Write-ProvisionLog "command: $command"
+        } else {
+            Write-ProvisionLog "retrying in $delay seconds (attempt $attempt/$attempts): $command"
+            Start-Sleep -Seconds $delay
+        }
+        try {
+            & cmd.exe /c $command 2>&1 | ForEach-Object { Write-ProvisionLog "  $_" }
+            $code = $LASTEXITCODE
+            if ($code -eq 0) {
+                $succeeded = $true
+            } else {
+                Write-ProvisionLog "  non-zero exit: $code"
+            }
+        } catch {
+            Write-ProvisionLog "command failed: $command - $($_.Exception.Message)"
+        }
+    }
+    if (-not $succeeded) { [void]$failures.Add("command:$command") }
+}
+
+# ---- packages Windows Update re-installs --------------------------------------------
+# Last, and only for the appx rules the preset marks firstBoot. Removing a provisioned package does
+# not bind Windows Update: during the first boot it delivered newer builds of DevHome and the
+# CrossDevice backend (0.100 -> 0.2100 and 1.26062 -> 1.26102 on the 2026-12-01 image), and both
+# registered again. Running after the commands also gives those deployments time to land, because
+# a removal that races one is refused rather than queued.
+$reinstalledScript = Join-Path (Split-Path -Parent $ConfigPath) 'Remove-ReinstalledApps.ps1'
+if ((Test-Path -LiteralPath $reinstalledScript) -and @($config.firstBootApps).Count -gt 0) {
+    Write-ProvisionLog '--- re-installed appx packages ---'
     try {
-        & cmd.exe /c $command 2>&1 | ForEach-Object { Write-ProvisionLog "  $_" }
-        if ($LASTEXITCODE -ne 0) {
-            Write-ProvisionLog "  non-zero exit: $LASTEXITCODE"
-            [void]$failures.Add("command:$command")
+        & $reinstalledScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 're-installed appx removal reported failures, see log above'
+            [void]$failures.Add('reinstalledApps')
         }
     } catch {
-        Write-ProvisionLog "command failed: $command - $($_.Exception.Message)"
-        [void]$failures.Add("command:$command")
+        Write-ProvisionLog "re-installed appx removal threw: $($_.Exception.Message)"
+        [void]$failures.Add('reinstalledApps')
     }
 }
 

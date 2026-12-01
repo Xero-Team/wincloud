@@ -2813,7 +2813,12 @@ provision:
     # 写明 "Only supported for online Windows images"，对挂载的离线镜像调用会被拒（Error 87）。
     # 所以放在首启，省下目标盘上约 7 GB（本仓库的 VM 底盘是 64 GB，这笔占比不小）。
     # 代价是装更新时没有这块缓冲，盘满的更新会失败——这也是 vm-dev 默认保留 Windows Update 的原因。
-    - 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'
+    # 首启第一分钟里 Windows Update 往往正在装补丁，这时 DISM 会以 0x800F0978 拒绝
+    # （"This operation is not supported when reserved storage is in use"，2026-12-01 那台实测），
+    # 而这是"忙"不是"坏"，所以按 45 秒退避重试 8 次；命令写成对象形式来带这两个字段。
+    - run: 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'
+      retries: 8
+      retryDelaySeconds: 45
     # WinRE 只能在装机后撤：构建期从 install.wim 删掉 winre.wim，Setup 的 SafeOS 阶段就提取
     # 不到它（0x80070003），安装直接失败。这里先停用恢复环境，再接管 ACL 删掉镜像文件，
     # 最终状态和原来"镜像里没有 WinRE"一致：没有重置此电脑、没有自动修复。

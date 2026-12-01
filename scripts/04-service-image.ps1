@@ -484,6 +484,25 @@ foreach ($rule in (Get-Section $preset 'registry')) {
     [void]$userRegistryRules.Add($rule)
 }
 
+# Appx rules flagged `firstBoot` are stripped from the image and checked again at first logon.
+# Removing a provisioned package does not stop Windows Update from delivering a newer build of it
+# during the first boot: DevHome and the CrossDevice backend came back as 0.2100/1.26102 on the
+# 2026-12-01 image. Only the rules that actually came back carry the flag, so the first-boot pass
+# stays short. The entry is one text pattern (id has no wildcard, match does), which is what
+# provision/Remove-ReinstalledApps.ps1 applies with -like.
+$firstBootApps = New-Object System.Collections.ArrayList
+foreach ($rule in (Get-Section $preset 'appx')) {
+    if ($null -eq $rule) { continue }
+    if (-not (Test-Key -Object $rule -Key 'firstBoot')) { continue }
+    if (-not [bool]$rule['firstBoot']) { continue }
+    if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'appx' -Item $rule)) { continue }
+    $pattern = if (Test-Key -Object $rule -Key 'id') { [string]$rule['id'] } else { [string]$rule['match'] }
+    [void]$firstBootApps.Add([pscustomobject]@{
+        match  = $pattern
+        reason = if (Test-Key -Object $rule -Key 'reason') { [string]$rule['reason'] } else { '' }
+    })
+}
+
 $provisionConfig = [pscustomobject]@{
     # Everything below is filtered through the resolved switches, so provision.json describes what
     # this build actually intends to do rather than what the preset text happens to contain.
@@ -509,9 +528,10 @@ $provisionConfig = [pscustomobject]@{
     tasks    = @(if ($provision -and (Test-Key -Object $provision -Key 'tasks')) {
             @($provision['tasks'] | Where-Object { Test-ToggleEnabled -Resolution $toggles -Section 'tasks' -Item $_ })
         } else { @() })
+    firstBootApps = @($firstBootApps)
 }
 Write-JsonFile -Path (Join-Path $stagingDir 'provision.json') -InputObject $provisionConfig
-Write-Detail "provision.json: winget=$($provisionConfig.winget.Count) offline=$($offlineEntries.Count) fonts=$($fontRecords.Count) features=$($provisionConfig.features.Count) commands=$($provisionConfig.commands.Count) tasks=$($provisionConfig.tasks.Count)"
+Write-Detail "provision.json: winget=$($provisionConfig.winget.Count) offline=$($offlineEntries.Count) fonts=$($fontRecords.Count) features=$($provisionConfig.features.Count) commands=$($provisionConfig.commands.Count) tasks=$($provisionConfig.tasks.Count) firstBootApps=$($firstBootApps.Count)"
 
 Write-Step "Mounting $wimPath"
 $mounted = $false
