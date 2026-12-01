@@ -327,6 +327,16 @@ if ($languageScript -notmatch "'Installed',\s*'InstallPending'") {
 }
 Write-Host 'languages: InstallPending counts as installed'
 
+# 0x80240438 是瞬时拒绝而不是缺 payload（2026.12.01 实测：两个能力在 15 秒内先后失败，邻居正常，
+# 前一周同一套 preset 全成功），所以安装要带重试，一次拒绝就得再要，别直接记成失败。
+foreach ($pattern in @('\$installAttempts\s*=\s*3', '\$installRetryDelaySeconds\s*=\s*60',
+        'for \(\$attempt = 1; \$attempt -le \$installAttempts', "'0x80240438'")) {
+    if ($languageScript -notmatch $pattern) {
+        throw "Configure-Languages.ps1 is missing the retry for transient Windows Update refusals: /$pattern/"
+    }
+}
+Write-Host 'languages: capability installs retry a transient Windows Update refusal'
+
 $service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
 
 # ---- 04's Get-Section cannot be piped -------------------------------------------------

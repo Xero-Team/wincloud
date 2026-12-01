@@ -124,7 +124,15 @@ $capabilityHints = @{
     '0x800f0954' = 'Windows Update is redirected to a WSUS server by policy'
     '0x800f081f' = 'no source available for this capability'
     '0x800f0906' = 'the payload needs the internet and it is unreachable'
+    '0x80240438' = 'Windows Update refused the request; the same image installed this capability on other runs, so this is transient rather than a missing payload'
 }
+
+# Windows Update 会直接拒掉一个能力请求（0x80240438）。2026.12.01 那台实测：Jpan 字体与 ko-KR
+# Basic 在 15 秒内先后失败，而相邻的 Handwriting 与 Fonts.Kore 各花 15-20 分钟装好了，前一周同一
+# 套 preset 的 13 个能力全成功——拒得快、邻居没事，说明是 WU 侧的瞬时拒绝而不是缺 payload，
+# 所以按 60 秒间隔再要两次，别让一次瞬时拒绝把首启标记挡掉。
+$installAttempts = 3
+$installRetryDelaySeconds = 60
 
 foreach ($locale in $locales) {
     $localePatterns = if ($localeOverrides.ContainsKey($locale)) { $localeOverrides[$locale] } else { $patterns }
@@ -165,17 +173,28 @@ foreach ($locale in $locales) {
             [void]$failures.Add("language:$name")
             continue
         }
-        try {
-            Write-LanguageLog "installing from Windows Update: $name (state: $state)"
-            $result = Add-WindowsCapability -Online -Name $name -ErrorAction Stop
-            Write-LanguageLog "install returned: $name restartNeeded=$([string]$result.RestartNeeded)"
-        } catch {
-            $message = $_.Exception.Message
-            Write-LanguageLog "install failed: $name - $message"
-            $code = ([regex]::Match($message, '0x[0-9a-fA-F]{8}')).Value.ToLowerInvariant()
-            if ($code -and $capabilityHints.ContainsKey($code)) {
-                Write-LanguageLog "  hint: $($capabilityHints[$code])"
+        $installed = $false
+        for ($attempt = 1; $attempt -le $installAttempts -and -not $installed; $attempt++) {
+            try {
+                if ($attempt -eq 1) {
+                    Write-LanguageLog "installing from Windows Update: $name (state: $state)"
+                } else {
+                    Write-LanguageLog "  retrying in $installRetryDelaySeconds seconds (attempt $attempt/$installAttempts): $name"
+                    Start-Sleep -Seconds $installRetryDelaySeconds
+                }
+                $result = Add-WindowsCapability -Online -Name $name -ErrorAction Stop
+                Write-LanguageLog "install returned: $name restartNeeded=$([string]$result.RestartNeeded)"
+                $installed = $true
+            } catch {
+                $message = $_.Exception.Message
+                Write-LanguageLog "install failed: $name - $message"
+                $code = ([regex]::Match($message, '0x[0-9a-fA-F]{8}')).Value.ToLowerInvariant()
+                if ($code -and $capabilityHints.ContainsKey($code)) {
+                    Write-LanguageLog "  hint: $($capabilityHints[$code])"
+                }
             }
+        }
+        if (-not $installed) {
             [void]$failures.Add("language:$name")
             continue
         }
