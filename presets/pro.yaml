@@ -78,7 +78,7 @@ toggles:
     # 当前产物：既有配置 + 直接从 DeekOS 清单里筛出来、有机制支撑的调优与服务禁用。
     vm-dev: [deekos-safe, deekos-services, privacy-deny, windows-update-on]
     # 再加上代价明确的那批（关时间同步 / IPv6 过渡 / CD-ROM 文件系统…），只在明确需要时用。
-    vm-dev-max: [deekos-safe, deekos-services, deekos-balanced, privacy-deny, deekos-risky, windows-update-on]
+    vm-dev-max: [deekos-safe, deekos-services, deekos-ui, deekos-balanced, privacy-deny, deekos-risky, windows-update-on]
     # 反向组合：把删掉/关掉的东西全部打开，用于对比"原版长什么样"。
     stock-like: [keep-apps, keep-defender, keep-windows-update, keep-winre, keep-wallpapers, keep-crash-reporting]
 
@@ -101,6 +101,11 @@ toggles:
     # 要 DeekOS 那种足迹时把它加进 profile（vm-dev-max 已经加了）。
     deekos-balanced:
       enable: ['risk:balanced']
+
+    # 界面偏好：WinUtil 的 WPFToggle* 里那些"改了看得见"的项。代价为零，但不是优化——
+    # 它们决定机器长什么样，不决定机器跑得多快——所以不进 vm-dev，按 profile 选用。
+    deekos-ui:
+      enable: ['id:dpref-*']
 
     # 隐私权限：按能力一律拒绝（摄像头/麦克风/位置/联系人/聊天/邮件/日程/拨号/无线电）。
     # 通配选择器命中 registry 段里所有 ConsentStore 规则，两条 hive 一起翻。
@@ -2806,6 +2811,158 @@ registry:
     name: LsaCfgFlags
     type: dword
     value: 0
+
+  # --- 通知、后台与可观测性（吸收自 WinUtil） ---
+  # 这一批来自 WinUtil（ChrisTitusTech/winutil，MIT）的 config/tweaks.json：只写注册表值，
+  # 不依赖在线系统、不调用外部工具，与本 preset 离线挂载写 hive 的机制一致，所以按值吸收。
+  # 没有吸收的那些连同原因写在 registry 段末尾的注释里。
+  #
+  # 操作中心与 toast 是两套东西：DisableNotificationCenter 关的是任务栏右侧的整个面板，
+  # ToastEnabled 关的是应用弹出的通知本体。只写前者，应用通知仍会从右下角冒出来。
+  - id: ds-notification-center-off
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Software\Policies\Microsoft\Windows\Explorer'
+    name: DisableNotificationCenter
+    type: dword
+    value: 1
+  - id: ds-toast-notifications-off
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\PushNotifications'
+    name: ToastEnabled
+    type: dword
+    value: 0
+  # 后台应用：UWP 退到后台后仍会被唤醒继续跑，GlobalUserDisabled=1 关总闸。
+  # 上面已有的 ds-wns-app-notification-off 只关了云通知，应用本身还在后台活动。
+  - id: ds-background-apps-off
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications'
+    name: GlobalUserDisabled
+    type: dword
+    value: 1
+  # 存储感知：自动清空回收站、删下载文件夹里的旧文件。一次性镜像里这些动作只是噪音。
+  - id: ds-storage-sense-off
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'
+    name: '01'
+    type: dword
+    value: 0
+  # WPBT（Windows Platform Binary Table）：固件启动时把 OEM 提供的二进制写进 %SystemRoot%\System32
+  # 并让 Windows 自动执行。它绕过安装流程、不在驱动签名审计范围内，关掉是纯收益。
+  - id: ds-wpbt-off
+    enabled: false
+    risk: safe
+    hive: system
+    key: 'ControlSet001\Control\Session Manager'
+    name: DisableWpbtExecution
+    type: dword
+    value: 1
+  # 蓝屏与登录的详细信息：只增加显示，不改变行为。目标机是排障用虚拟机，崩溃时看到 stop code
+  # 和出问题的驱动名比看一个表情符号有用，所以和 keep-crash-reporting 的方向一致。
+  - id: ds-bsod-verbose
+    enabled: false
+    risk: safe
+    hive: system
+    key: 'ControlSet001\Control\CrashControl'
+    name: DisplayParameters
+    type: dword
+    value: 1
+  - id: ds-bsod-no-emoticon
+    enabled: false
+    risk: safe
+    hive: system
+    key: 'ControlSet001\Control\CrashControl'
+    name: DisableEmoticon
+    type: dword
+    value: 1
+  - id: ds-verbose-logon
+    enabled: false
+    risk: safe
+    hive: software
+    key: 'Microsoft\Windows\CurrentVersion\Policies\System'
+    name: VerboseStatus
+    type: dword
+    value: 1
+  # StorSvc：WinUtil 把它设成 Manual 而不是 Disabled。它负责存储设备策略与磁盘清理的后端，
+  # 被 Windows 内部多处按需调用；Disabled 会让"设置→存储"与部分驱动安装流程报错。
+  - id: dsvc-storsvc-manual
+    enabled: false
+    risk: safe
+    hive: system
+    key: 'ControlSet001\Services\StorSvc'
+    name: Start
+    type: dword
+    value: 3
+  # --- 界面偏好（吸收自 WinUtil，id: dpref-*） ---
+  # 这些不是优化，是口味：改了看得见，不改也没关系，所以不进 vm-dev，由 groups.deekos-ui
+  # 选中后按 profile 选用（vm-dev-max 已带上）。
+  # WinUtil 里另有几条 toggle 写的就是 Windows 默认值——窗口贴靠 WindowArrangementActive=1、
+  # 任务栏居中 TaskbarAl=1、登录背景模糊 DisableAcrylicBackgroundOnLogon=0——写它们等于没写，
+  # 所以没有吸收；粘滞键 Flags=506 属于辅助功能，改错会让人按不了键，同样不吸收。
+  - id: dpref-taskbar-end-task
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings'
+    name: TaskbarEndTask
+    type: dword
+    value: 1
+  - id: dpref-scrollbars-always
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Control Panel\Accessibility'
+    name: DynamicScrollbars
+    type: dword
+    value: 0
+  - id: dpref-hidden-files
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: Hidden
+    type: dword
+    value: 1
+  - id: dpref-battery-percentage
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    name: IsBatteryPercentageEnabled
+    type: dword
+    value: 1
+  - id: dpref-taskbar-search-icon
+    enabled: false
+    risk: safe
+    hive: user
+    key: 'Software\Microsoft\Windows\CurrentVersion\Search'
+    name: SearchboxTaskbarMode
+    type: dword
+    value: 1
+
+  # 没有从 WinUtil 吸收的那批，逐条记原因，免得下次有人再查一遍：
+  #   EdgeDebloat（17 条策略）/ RemoveEdge  —— provision/Remove-Edge.ps1 直接删 Edge，策略没有宿主
+  #   RemoveOneDrive                        —— provision/Remove-OneDrive.ps1
+  #   Widget / DisableStoreSearch           —— appx 段删 WebExperience 与 Store 本体
+  #   BraveDebloat / RazerBlock / LogiBlock —— 第三方应用与外设策略，不属于 OS 基线
+  #   NewOutlook                            —— Office 部署范畴
+  #   DisableWarningForUnsignedRdp          —— 降低安全，方向相反
+  #   OOSUbutton / AddUltPerf / RemoveUltPerf —— 依赖外部工具或 powercfg -import，不属于 registry 段
+  #   DiskCleanup / DeleteTempFiles / RestorePoint / ExplorerAutoDiscovery
+  #                                         —— 都是对在线系统的操作（Checkpoint-Computer、
+  #                                            清理 Bags MRU、icacls /deny），构建期没有这些条件。
+  #                                            RestorePoint 还与本 preset 的 ds-systemrestore-off 相反。
+  #   Hiber                                 —— 写的是 Session Manager\Power\HibernateEnabled，与上面
+  #                                            Control\Power\HibernateEnabled 不是同一个键，重复写无意义。
+  #   StartMenuRecommendations              —— 写 HideRecommendedSection=0 靠 WinUtil 自己的
+  #                                            Get-WinUtilToggleStatus 反读状态，方向需要实测，不照抄。
 
 # 以下段落只在目标机首启时执行（CI 不启动虚拟机）。
 provision:
