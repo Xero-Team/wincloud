@@ -2813,9 +2813,13 @@ provision:
     # 写明 "Only supported for online Windows images"，对挂载的离线镜像调用会被拒（Error 87）。
     # 所以放在首启，省下目标盘上约 7 GB（本仓库的 VM 底盘是 64 GB，这笔占比不小）。
     # 代价是装更新时没有这块缓冲，盘满的更新会失败——这也是 vm-dev 默认保留 Windows Update 的原因。
-    # 首启第一分钟里 Windows Update 往往正在装补丁，这时 DISM 会以 0x800F0978 拒绝
-    # （"This operation is not supported when reserved storage is in use"，2026-12-01 那台实测），
-    # 而这是"忙"不是"坏"，所以按 45 秒退避重试 8 次；命令写成对象形式来带这两个字段。
+    # 只要 Windows Update 正把补丁铺进保留存储，DISM 就以 0x800F0975 拒绝（"This operation is
+    # not supported when reserved storage is in use. Please wait for any servicing operations to
+    # complete and then try again later."）。首启整段都在收补丁——2026.12.01 那台实测里语言阶段
+    # 走了 2 小时 47 分，命令阶段的 CBS 仍在处理 pending 操作——所以 45 秒退避 8 次撞不到空闲窗口，
+    # 8/8 全失败，标记因此没写。VMware/AWS 针对同一个错误码给的处理是先把 ReserveManager 的
+    # ActiveScenario 归零再调 DISM，这里照做：先清场景标记，后面的重试只兜残余的忙。
+    - 'reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager" /v ActiveScenario /t REG_DWORD /d 0 /f'
     - run: 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'
       retries: 8
       retryDelaySeconds: 45

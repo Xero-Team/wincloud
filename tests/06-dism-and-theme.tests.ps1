@@ -51,12 +51,28 @@ $provisionCommandText = @($provisionCommands | ForEach-Object { Get-ProvisionCom
 if (-not ($provisionCommandText | Where-Object { $_ -match '^reagentc\s+/disable' })) { throw 'provision.commands should disable WinRE at first boot' }
 # Reserved storage can only be switched off online: DISM documents /Set-ReservedStorageState as
 # "Only supported for online Windows images", so a mounted-image call would be rejected (Error 87).
-# It also fails with 0x800F0978 while Windows Update is servicing at first logon (measured
-# 2026-12-01: "This operation is not supported when reserved storage is in use"), so the entry has
-# to carry retry options - one refusal must not leave the marker unwritten.
+# It also fails with 0x800F0975 while Windows Update is putting updates into reserved storage
+# (measured 2026-12-01: "This operation is not supported when reserved storage is in use. Please wait
+# for any servicing operations to complete"), and the whole first boot is one long servicing window,
+# so retries alone never caught an idle moment. Clearing ReserveManager\ActiveScenario first is what
+# VMware/AWS document for that exact error code; the retry entry stays for the residual busy case.
 $reservedStorage = @($provisionCommands | Where-Object { (Get-ProvisionCommandText $_) -match 'Set-ReservedStorageState\s+/State:Disabled' })
 if ($reservedStorage.Count -eq 0) {
     throw 'provision.commands should disable reserved storage; it cannot be done offline'
+}
+$scenarioResetIndex = -1
+for ($i = 0; $i -lt $provisionCommandText.Count; $i++) {
+    if ($provisionCommandText[$i] -match 'ReserveManager.*/v\s+ActiveScenario\s+/t\s+REG_DWORD\s+/d\s+0') {
+        $scenarioResetIndex = $i
+        break
+    }
+}
+if ($scenarioResetIndex -lt 0) {
+    throw 'provision.commands should clear ReserveManager\ActiveScenario before disabling reserved storage'
+}
+$disableIndex = $provisionCommandText.IndexOf('DISM.exe /Online /Set-ReservedStorageState /State:Disabled')
+if ($disableIndex -lt 0 -or $disableIndex -lt $scenarioResetIndex) {
+    throw 'the active scenario must be cleared before DISM disables reserved storage'
 }
 $reservedStorageEntry = $reservedStorage[0]
 if ($reservedStorageEntry -is [string]) {

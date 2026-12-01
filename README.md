@@ -71,6 +71,9 @@ provision:                            # 目标机首启执行（CI 不开机）
   offline: []                         # 空：安装全部走 winget
   commands:
     - 'powercfg /hibernate off'
+    # 保留存储：先清 ReserveManager\ActiveScenario，再让 DISM 关。WU 正往保留存储里铺补丁时
+    # DISM 会以 0x800F0975 拒绝，清掉场景标记才放行；重试只兜残余的忙。
+    - 'reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager" /v ActiveScenario /t REG_DWORD /d 0 /f'
     # 命令可以是字符串，也可以是带重试的对象：首启时 Windows Update 可能正在收补丁，
     # 这类“被占用”的失败重试即可，不该让整台机器停在 failure 上。
     - run: 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'   # 仅在线可用
@@ -580,7 +583,7 @@ OneDrive 在零售版里**不是 appx**：`Get-AppxPackage *OneDrive*` 为空，
 | 项 | 开启位置 | 得到的 | 失去的 | 回滚 |
 | --- | --- | --- | --- | --- |
 | WinRE 移除 | `provision.commands` 里的 `reagentc /disable`（首启执行） | 约 500 MB、更短的首次启动 | "重置此电脑"、自动修复、启动修复全部不可用 | 去掉那条 command 重建镜像。已装机器**无法**恢复，只能重装 |
-| 保留存储关闭 | `provision.commands` 里的 `DISM /Online /Set-ReservedStorageState /State:Disabled`（带 8×45 秒重试） | 目标盘上约 7 GB 的保留空间还给用户 | 更新下载没有预留缓冲，盘满时补丁会失败（所以 `windows-update-on` 默认保留） | 去掉那条 command，或在线执行 `DISM /Online /Set-ReservedStorageState /State:Enabled` |
+| 保留存储关闭 | `provision.commands` 里的 `ActiveScenario` 归零 + `DISM /Online /Set-ReservedStorageState /State:Disabled`（带 8×45 秒重试） | 目标盘上约 7 GB 的保留空间还给用户 | 更新下载没有预留缓冲，盘满时补丁会失败（所以 `windows-update-on` 默认保留） | 去掉那两条 command，或在线执行 `DISM /Online /Set-ReservedStorageState /State:Enabled` |
 | Defender 关闭 | `registry` 段 8 条策略 + 9 个服务 `Start=4` + 删 `ProgramData\Microsoft\Windows Defender` | 实时扫描的 CPU/IO 开销归零，测试大型安装包快很多 | 没有实时防护、没有按访问扫描、没有云保护。**下载的测试样本可以直接执行** | 删掉那 18 条并重建；已装机器需要手工改回策略与服务并重启 |
 | VBS/HVCI 关闭（`vm-dev-max` 才有） | `drisk-vbs-off` / `drisk-hvci-off` / `drisk-lsacfg-off`，由 `deekos-risky` 打开 | 去掉 HVCI/HVPT 的嵌套虚拟化开销（独立基准约 5%，重 CPU 负载最高 17%）；宿主同时开 VBS 时 VMware Workstation 的嵌套虚拟化退化问题一并消失 | 失去内存完整性、凭据保护与内核级代码完整性；物理机被物理接触时少一层防线。`hypervisorlaunchtype` 不动，WSL2/Hyper-V 不受影响 | 把三条 `enabled` 改回 `false` 重建，或在已装机器上改回 `EnableVirtualizationBasedSecurity=1` / HVCI `Enabled=1` / `LsaCfgFlags=2` 后重启 |
 
