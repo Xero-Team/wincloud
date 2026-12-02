@@ -380,6 +380,20 @@ if ($optimizeIndex -gt $commitIndex) { throw 'Optimize-Image must run before the
 $pruneIndex = $service.IndexOf('Pruning media and optional payloads')
 if ($pruneIndex -lt 0 -or $pruneIndex -gt $commitIndex) { throw 'pruning must run inside the mount session' }
 
+# The no-match budget is a gate, not a report. Run 46914404252 died on it after committing and
+# recompressing the image - twelve minutes spent producing a WIM that was then thrown away - so
+# the check has to sit before the commit, where the rule results already exist.
+$budgetIndex = $service.IndexOf('no-match budget exceeded')
+if ($budgetIndex -lt 0) { throw '04-service-image.ps1 has no no-match budget gate' }
+if ($budgetIndex -gt $commitIndex) { throw 'the no-match budget must be checked before the image is committed' }
+
+# The gate calls Get-Count, and a PowerShell function only exists once its definition has run.
+# Defining it next to the summary, where it used to live, leaves every call above it undefined.
+$countDefIndex = $service.IndexOf('function Get-Count')
+if ($countDefIndex -lt 0 -or $countDefIndex -gt $budgetIndex) {
+    throw 'Get-Count must be defined before the no-match budget calls it'
+}
+
 # The boot optimization is an optimization: a DISM refusal must be recorded, not fatal. Observed
 # as 0xd000003a right after /ResetBase, which reports "No operation was performed" and leaves the
 # image intact - discarding a fully serviced image there would cost the whole build.
@@ -463,5 +477,5 @@ if (-not $onGhost.removed) { throw 'an absent path already satisfies the postcon
 if ($onGhost.bytes -ne 0) { throw 'a missing path must measure as zero bytes' }
 if ($onGhost.reset) { throw 'an absent path must not trigger an ownership reset' }
 
-Write-Host "order: prune=$pruneIndex optimize=$optimizeIndex commit=$commitIndex"
+Write-Host "order: prune=$pruneIndex optimize=$optimizeIndex budget=$budgetIndex commit=$commitIndex"
 Write-Host "`nALL DISM/THEME CHECKS PASSED"

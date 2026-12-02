@@ -154,5 +154,8 @@ appx:
 features:
   - name: Printing-XPSServices-Features
   - name: WorkFolders-Client
-  - name: Internet-Explorer-Optional-amd64
+  # Internet-Explorer-Optional-amd64 used to be listed here. Windows 11 media never carries it
+  # (the IE11 desktop app was dropped with Win10), and every build since has logged it as a
+  # no-match - it was consuming the budget meant for real layout changes, so it is gone rather
+  # than tolerated. Web compatibility is Edge's IE mode, which the `edge` switch controls.
 

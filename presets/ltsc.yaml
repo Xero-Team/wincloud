@@ -55,9 +55,9 @@ appx:
   # provision.onedrive；Remove-OneDrive.ps1 找不到安装器时只清残留，不报失败。
 
 features:
-  # LTSC 2024 不再提供 IE11 可选功能（pro 里的 Internet-Explorer-Optional-amd64 在这里
-  # 只会 no-match），所以不列。LTSC 上的网页兼容由 Edge 的 IE 模式承担，而本 preset 在首启
-  # 把 Edge 卸掉——真需要 IE 模式时，把 provision.edge.remove 关掉重新构建。
+  # LTSC 2024 的网页兼容由 Edge 的 IE 模式承担，而本 preset 在首启把 Edge 卸掉——真需要
+  # IE 模式时，把 provision.edge.remove 关掉重新构建。IE11 的可选功能在 Win11 介质上根本
+  # 不存在，pro 里那条同名规则已经因为纯 no-match 被删掉了。
   #
   # LPD/LPR 打印服务：本机不是打印服务器，打印走客户端直连。
   - name: Printing-XPSServices-Features

@@ -357,6 +357,7 @@ if ($failures.Count -gt 0) {
 $appxRemoved = @($service.appx | Where-Object { $_.status -eq 'removed' })
 $appxSkipped = @($service.appx | Where-Object { $_.status -eq 'skipped' })
 $appxNoMatch = @($service.appx | Where-Object { $_.status -eq 'no-match' })
+$featureNoMatch = @($service.features | Where-Object { $_.status -eq 'no-match' })
 $capRemoved = @($service.capabilities | Where-Object { $_.status -eq 'removed' })
 $capNoMatch = @($service.capabilities | Where-Object { $_.status -eq 'no-match' })
 $regSet = @($service.registry | Where-Object { $_.status -eq 'set' })
@@ -476,7 +477,7 @@ foreach ($entry in ($appxRemoved | Sort-Object detail -Unique)) {
 [void]$report.Add('Declared in the preset but absent from this image. Kept so one preset covers several releases;')
 [void]$report.Add('anything unexpected here is a signal that the image layout changed.')
 [void]$report.Add('')
-foreach ($entry in @($appxNoMatch) + @($capNoMatch)) {
+foreach ($entry in @($appxNoMatch) + @($featureNoMatch) + @($capNoMatch)) {
     [void]$report.Add("- $($entry.rule) ($($entry.detail))")
 }
 [void]$report.Add('')

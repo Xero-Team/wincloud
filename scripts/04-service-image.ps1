@@ -164,6 +164,13 @@ function Remove-ImagePath {
     }
 }
 
+# Used by the no-match budget long before the summary prints, so it has to be defined here:
+# a function definition only takes effect once the script has executed it.
+function Get-Count {
+    param($List, [string]$Status)
+    @($List | Where-Object { $_.status -eq $Status }).Count
+}
+
 Write-Step "Preset: $PresetPath"
 
 # ---- payload staging ---------------------------------------------------------------
@@ -669,6 +676,37 @@ try {
         Write-Detail 'no languages section'
     }
 
+    # ---- no-match budget -----------------------------------------------------------
+    # Checked here, not with the summary: the summary needs the committed WIM for its size, but
+    # the budget only needs the rule results. A preset that overruns it has to stop before the
+    # 12-minute commit and recompress, or the build burns that time producing an image it then
+    # throws away.
+    #
+    # The report's no-match column is the alarm for "the media layout changed", but the preset
+    # keeps rules for other editions on purpose, so a raw non-zero count is noise. The budget is
+    # per section: exceed it and the build stops here, where the reason is still in service.json.
+    $noMatchBudget = if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'noMatchBudget')) { $imageConfig['noMatchBudget'] } else { $null }
+    if ($noMatchBudget) {
+        $noMatchCounts = @{
+            appx         = (Get-Count $appxResults 'no-match')
+            features     = (Get-Count $featureResults 'no-match')
+            capabilities = (Get-Count $capabilityResults 'no-match')
+        }
+        $overBudget = New-Object System.Collections.ArrayList
+        foreach ($section in @('appx', 'features', 'capabilities')) {
+            if (-not (Test-Key -Object $noMatchBudget -Key $section)) { continue }
+            $limit = [int]$noMatchBudget[$section]
+            if ($noMatchCounts[$section] -gt $limit) {
+                [void]$overBudget.Add("$section=$($noMatchCounts[$section]) > $limit")
+            }
+        }
+        if ($overBudget.Count -gt 0) {
+            throw "no-match budget exceeded: $($overBudget -join ', '). The media layout changed; review report/service.json."
+        }
+        $budgetText = @($noMatchBudget.Keys | ForEach-Object { "$_<=$($noMatchBudget[$_])" }) -join ' '
+        Write-Detail "no-match budget: $budgetText"
+    }
+
     # ---- offline registry ----------------------------------------------------------
     Write-Step 'Offline registry'
     # `default` is System32\config\DEFAULT (HKEY_USERS\.DEFAULT, used by service accounts);
@@ -965,11 +1003,6 @@ Write-JsonFile -Path (Join-Path $reportDir 'service.json') -InputObject ([pscust
     servicedAt   = (Get-Date).ToUniversalTime().ToString('o')
 })
 
-function Get-Count {
-    param($List, [string]$Status)
-    @($List | Where-Object { $_.status -eq $Status }).Count
-}
-
 Write-Step 'Servicing summary'
 Write-Detail "appx:       removed=$(Get-Count $appxResults 'removed') skipped=$(Get-Count $appxResults 'skipped') no-match=$(Get-Count $appxResults 'no-match') failed=$(Get-Count $appxResults 'failed')"
 Write-Detail "features:   changed=$(Get-Count $featureResults 'disabled') skipped=$(Get-Count $featureResults 'skipped') no-match=$(Get-Count $featureResults 'no-match')"
@@ -980,36 +1013,9 @@ Write-Detail "switches:   enabled=$(@($toggleReport | Where-Object { $_.enabled 
 Write-Detail "boot opt:   $bootOptimize"
 Write-Detail "wim size:   $(Get-SizeMb -Path $wimPath) MB"
 
-$noMatch = (Get-Count $appxResults 'no-match') + (Get-Count $capabilityResults 'no-match')
+$noMatch = (Get-Count $appxResults 'no-match') + (Get-Count $featureResults 'no-match') + (Get-Count $capabilityResults 'no-match')
 if ($noMatch -gt 0) {
     Write-Note "$noMatch rule(s) matched nothing. That is expected for rules kept for other editions; review report/service.json before shipping."
-}
-
-# ---- no-match budget -----------------------------------------------------------------
-# The report's no-match column is the alarm for "the media layout changed", but the preset keeps
-# rules for other editions on purpose, so a raw non-zero count is noise. The budget is per section:
-# exceed it and the build stops here, where the reason is still in service.json, instead of shipping
-# an image whose removals silently did nothing.
-$noMatchBudget = if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'noMatchBudget')) { $imageConfig['noMatchBudget'] } else { $null }
-if ($noMatchBudget) {
-    $noMatchCounts = @{
-        appx         = (Get-Count $appxResults 'no-match')
-        features     = (Get-Count $featureResults 'no-match')
-        capabilities = (Get-Count $capabilityResults 'no-match')
-    }
-    $overBudget = New-Object System.Collections.ArrayList
-    foreach ($section in @('appx', 'features', 'capabilities')) {
-        if (-not (Test-Key -Object $noMatchBudget -Key $section)) { continue }
-        $limit = [int]$noMatchBudget[$section]
-        if ($noMatchCounts[$section] -gt $limit) {
-            [void]$overBudget.Add("$section=$($noMatchCounts[$section]) > $limit")
-        }
-    }
-    if ($overBudget.Count -gt 0) {
-        throw "no-match budget exceeded: $($overBudget -join ', '). The media layout changed; review report/service.json."
-    }
-    $budgetText = @($noMatchBudget.Keys | ForEach-Object { "$_<=$($noMatchBudget[$_])" }) -join ' '
-    Write-Detail "no-match budget: $budgetText"
 }
 
 # Every tolerated failure above (dism /AnalyzeComponentStore, dism /Optimize-Image, reg add,

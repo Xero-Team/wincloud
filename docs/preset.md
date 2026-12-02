@@ -8,11 +8,13 @@
 
 **命不中不会静默消失。** 一份到处 `no-match` 的 preset 说明介质布局变了，报告里会直接列出来。
 `image.noMatchBudget` 把这件事从"看报告的人注意到"变成"构建自己会停"：每个 section 给一个上限，
-超过就失败。规则是跨版本保留的，非零本身不是问题（当前介质上 appx=10），所以给的是预算而不是零。
+超过就失败。规则是跨版本保留的，非零本身不是问题（2026-12-02 的 26300.9457 介质上
+appx=10 / features=0 / capabilities=0），所以给的是预算而不是零。检查发生在提交镜像**之前**：
+预算超了就不该再花十二分钟做 commit 和 recompress，产出一个马上被丢掉的 WIM。
 
 **介质版本也是被钉住的。** Fido 的 `-Rel Latest` 每次拉最新镜像，而每次月度更新都可能让规则成片失效。
-`image.supportedBuilds` 写这份 preset 复核过的 `Major.Minor.Build`，`07-verify` 对不上就让构建失败，
-换介质时先看清楚新 build 上还剩哪些规则，再决定改 preset 还是抬预算。
+`image.supportedBuilds` 写这份 preset 复核过的 `Major.Minor.Build`（当前 `10.0.26300`），
+`07-verify` 对不上就让构建失败，换介质时先看清楚新 build 上还剩哪些规则，再决定改 preset 还是抬预算。
 
 **共享段只有一份。** 与介质无关的部分（`image` / `toggles` / `capabilities` / `languages` /
 `registry` / `provision`）放在 `presets/base.yaml`，`pro.yaml` 与 `ltsc.yaml` 用 `extends: base.yaml`

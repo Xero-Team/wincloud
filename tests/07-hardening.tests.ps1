@@ -329,6 +329,16 @@ if ($verify -notmatch 'every registry value verified by readback') { throw '07-v
 foreach ($needle in @('registry survives:', "status -eq 'set'", 'verify-hives', 'reg.exe')) {
     if ($verify -notmatch [regex]::Escape($needle)) { throw "07-verify does not re-check the committed registry: missing $needle" }
 }
+
+# The no-match budget is only as good as the report that explains it. Until run 46914404252 the
+# "matched nothing" section listed appx and capabilities but not features, which is exactly how a
+# dead IE11 rule stayed invisible while the budget was tuned against that same section.
+if ($verify -notmatch [regex]::Escape('$featureNoMatch')) {
+    throw '07-verify never collects feature no-matches, so the report cannot show them'
+}
+if ($verify -notmatch [regex]::Escape('@($appxNoMatch) + @($featureNoMatch)')) {
+    throw 'the matched-nothing section must combine appx, feature and capability rules'
+}
 $serviceMeta = @('hive', 'key', 'type', 'value')
 foreach ($field in $serviceMeta) {
     if ($service -notmatch "\`$metadata\['$field'\]") { throw "04 does not record '$field' on registry results for the 07 re-check" }

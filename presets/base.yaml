@@ -31,8 +31,9 @@ image:
   optimizeBoot: false
   # 每个 section 的 no-match 上限。规则是跨版本保留的，所以非零本身不是问题；超过上限说明
   # 介质布局变了、规则成片失效，报告里的黄字会变成日常噪声，索性让构建直接失败。
-  # 2026-12-02 的介质上实测 appx=10 / features=0 / capabilities=0，这里留一点余量；
-  # 换介质时先看 report/service.json，再决定是调整 preset 还是抬高预算。
+  # 2026-12-02 的介质（10.0.26300.9457）上实测 appx=10 / features=0 / capabilities=0，
+  # 这里留一点余量；换介质时先看 report/service.json，再决定是调整 preset 还是抬高预算。
+  # 检查发生在提交镜像之前，超预算时不会白烧一次 commit + recompress。
   noMatchBudget:
     appx: 12
     features: 0
@@ -40,8 +41,10 @@ image:
   # 受支持的介质版本（Get-WindowsImage 的 Version，取 Major.Minor.Build）。
   # Fido 的 -Rel Latest 拿到什么就烤什么，这里把"这版 preset 对过哪些 build"写死，
   # 07-verify 对不上就让构建失败，避免一次月度镜像升级悄悄绕过所有规则。
+  # 26300 是 2026-12-02 实测的 -Rel Latest（Windows11_Client_x64_en-us_26300_9457.iso）；
+  # 26100 那份是 24H2 时代的记录，已经对不上 Fido 现在发出来的介质。
   supportedBuilds:
-    - '10.0.26100'
+    - '10.0.26300'
   # 删除壁纸/锁屏/4K 素材。纯色桌面不需要它们，Windows 在文件缺失时回退到背景色。
   removePaths:
     - 'Windows\Web\Wallpaper'
