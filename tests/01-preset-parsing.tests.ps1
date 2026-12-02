@@ -8,7 +8,9 @@ Import-Module (Join-Path $repo 'scripts/lib/Common.psm1') -Force
 
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $repo 'scripts/04-service-image.ps1'), [ref]$null, [ref]$null)
-$wanted = @('Get-Section', 'Convert-RegType')
+# Convert-RegType moved to Common.psm1 (07-verify needs it too), so it comes from the imported
+# module; Get-Section is still local to the script and is pulled out of its AST.
+$wanted = @('Get-Section')
 foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
     if ($wanted -contains $fn.Name) { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
@@ -111,5 +113,96 @@ foreach ($edition in @('Pro', 'Education', 'Home', 'Enterprise')) {
     if ($edition -eq 'Education' -and $hits[0] -ne 'Windows 11 Education') { throw 'Education resolved to a qualified edition' }
     if ($edition -eq 'Pro' -and $hits[0] -ne 'Windows 11 Pro') { throw 'Pro resolved to a qualified edition' }
 }
+
+# ---- preset inheritance -------------------------------------------------------------
+# pro.yaml and ltsc.yaml extend presets/base.yaml. The merge is what keeps two editions from
+# drifting, so the rules matter: maps merge key by key (a child can add one registry value), lists
+# and scalars replace (appending to an ordered rule list would silently reorder it), and extends
+# itself never survives into the document a build reads.
+$scratch = Join-Path ([System.IO.Path]::GetTempPath()) ('wincloud-preset-' + [guid]::NewGuid().ToString('n'))
+New-Item -ItemType Directory -Path $scratch | Out-Null
+try {
+    @'
+image:
+  resetBase: true
+  recompress: true
+toggles:
+  active: [one]
+  groups:
+    first:
+      enable: ['id:a']
+registry:
+  - hive: system
+    key: A
+'@ | Set-Content -LiteralPath (Join-Path $scratch 'base.yaml') -Encoding utf8
+
+    @'
+extends: base.yaml
+name: child
+image:
+  resetBase: false
+toggles:
+  groups:
+    second:
+      enable: ['id:b']
+registry:
+  - hive: system
+    key: B
+'@ | Set-Content -LiteralPath (Join-Path $scratch 'child.yaml') -Encoding utf8
+
+    $child = Read-Preset -Path (Join-Path $scratch 'child.yaml')
+    if (Test-Key -Object $child -Key 'extends') { throw 'extends survived the merge' }
+    if ([string]$child['name'] -ne 'child') { throw 'the child did not keep its own name' }
+    if ($child['image']['resetBase'] -ne $false) { throw 'a scalar in the child did not replace the parent' }
+    if ($child['image']['recompress'] -ne $true) { throw 'a parent key the child never mentions was dropped' }
+    $groups = @($child['toggles']['groups'].Keys)
+    if ($groups -notcontains 'first' -or $groups -notcontains 'second') {
+        throw "nested maps did not merge: $($groups -join ', ')"
+    }
+    if (@($child['toggles']['active']) -notcontains 'one') { throw 'a parent list was emptied by the merge' }
+    $keys = @($child['registry'] | ForEach-Object { [string]$_['key'] })
+    if ($keys -ne @('B')) { throw "a child list must replace the parent's, got: $($keys -join ', ')" }
+
+    # A preset that names a parent which is not there has to say so, not build an empty image.
+    @'
+extends: nowhere.yaml
+name: broken
+'@ | Set-Content -LiteralPath (Join-Path $scratch 'broken.yaml') -Encoding utf8
+    $failed = $false
+    try { $null = Read-Preset -Path (Join-Path $scratch 'broken.yaml') } catch { $failed = $true }
+    if (-not $failed) { throw 'a missing parent preset was accepted' }
+
+    # A cycle must report the chain instead of recursing until the process dies.
+    @'
+extends: loop-b.yaml
+name: loop-a
+'@ | Set-Content -LiteralPath (Join-Path $scratch 'loop-a.yaml') -Encoding utf8
+    @'
+extends: loop-a.yaml
+name: loop-b
+'@ | Set-Content -LiteralPath (Join-Path $scratch 'loop-b.yaml') -Encoding utf8
+    $failed = $false
+    try { $null = Read-Preset -Path (Join-Path $scratch 'loop-a.yaml') } catch { $failed = $_.Exception.Message -match 'cycle' }
+    if (-not $failed) { throw 'a preset inheritance cycle was not reported as a cycle' }
+    Write-Host 'inheritance: maps merge, lists replace, extends does not survive, cycles and missing parents fail'
+} finally {
+    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ---- the shipped presets actually inherit ------------------------------------------
+# The merge is only worth having if both editions use it; a preset that quietly inlined its copy
+# again would pass every rule assertion above and drift anyway.
+foreach ($name in @('pro', 'ltsc')) {
+    $path = Join-Path $repo "presets/$name.yaml"
+    $raw = Get-Content -LiteralPath $path -Raw -Encoding utf8 | ConvertFrom-Yaml
+    if (-not (Test-Key -Object $raw -Key 'extends')) { throw "$name.yaml does not extend base.yaml" }
+    if ([string]$raw['extends'] -ne 'base.yaml') { throw "$name.yaml extends '$($raw['extends'])'" }
+    foreach ($section in @('image', 'toggles', 'capabilities', 'languages', 'registry', 'provision')) {
+        if (Test-Key -Object $raw -Key $section) {
+            throw "$name.yaml still carries the shared '$section' section instead of inheriting it"
+        }
+    }
+}
+Write-Host 'presets: pro.yaml and ltsc.yaml inherit base.yaml and carry only their own rules'
 
 Write-Host "`nALL LOCAL CHECKS PASSED"

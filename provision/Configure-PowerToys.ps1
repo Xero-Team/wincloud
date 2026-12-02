@@ -37,7 +37,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 if (-not $config.powerToys) {
     Write-PowerToysLog 'no powerToys section in provision.json, nothing to configure'
     exit 0

@@ -40,7 +40,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 if (-not $config.network) {
     Write-NetworkLog 'no network section in provision.json, nothing to configure'
     exit 0

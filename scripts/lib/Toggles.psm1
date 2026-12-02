@@ -42,6 +42,40 @@ Set-StrictMode -Version Latest
 # deliberately not matched by any `risk:` selector.
 $script:ToggleRiskLevels = @('safe', 'balanced', 'risky')
 
+# Every switchable rule is a map whose keys are read by 04, FirstBoot or this module. A misspelled
+# key is silent otherwise: `enalbed: false` leaves the rule enabled and the build passes, which is
+# the same "looks configured but is not" failure this repository rejects for selector typos. The
+# allowed set is per section because a registry rule and an appx rule share almost nothing.
+$script:ToggleAllowedKeys = @{
+    appx          = @('id', 'match', 'enabled', 'reason', 'risk', 'gain', 'cost', 'firstBoot')
+    features      = @('name', 'enabled', 'reason', 'risk', 'gain', 'cost')
+    capabilities  = @('name', 'enabled', 'reason', 'risk', 'gain', 'cost')
+    registry      = @('id', 'hive', 'key', 'name', 'type', 'value', 'enabled', 'reason', 'risk', 'gain', 'cost')
+    path          = @()
+    winget        = @('id', 'scope', 'enabled', 'reason', 'risk', 'gain', 'cost')
+    offline       = @('name', 'url', 'file', 'path', 'sha256', 'args', 'run', 'extract', 'enabled', 'reason', 'risk', 'gain', 'cost')
+    commands      = @('run', 'retries', 'retryDelaySeconds', 'enabled', 'reason', 'risk', 'gain', 'cost')
+    tasks         = @()
+    windowsUpdate = @('name', 'enabled', 'reason', 'risk', 'gain', 'cost')
+}
+
+function Assert-ToggleRuleKeys {
+    param(
+        [Parameter(Mandatory)][string]$Section,
+        [AllowNull()]$Rule,
+        [Parameter(Mandatory)][string]$Selector
+    )
+    # Scalar sections (a task path, a pruned path) and scalar winget entries have no keys to check.
+    if ($null -eq $Rule -or $Rule -is [string] -or $Rule -isnot [System.Collections.IDictionary]) { return }
+    if (-not $script:ToggleAllowedKeys.ContainsKey($Section)) { return }
+    $allowed = @($script:ToggleAllowedKeys[$Section])
+    foreach ($key in @($Rule.Keys)) {
+        if ($allowed -notcontains [string]$key) {
+            throw "rule '$Selector' has unknown key '$key' in section '$Section'; allowed: $($allowed -join ', ')"
+        }
+    }
+}
+
 function Test-ToggleProperty {
     param(
         [AllowNull()]$Object,
@@ -104,6 +138,9 @@ function Get-ToggleSelector {
             return "command:$text"
         }
         'tasks' { return "task:$([string]$Item)" }
+        # provision.windowsUpdate is one map rather than a list; its `name` is the switch, so a
+        # profile can turn the final first-boot disable off without editing the map's values.
+        'windowsUpdate' { return "windowsUpdate:$([string]$Item['name'])" }
         default { throw "Get-ToggleSelector does not know section '$Section'" }
     }
 }
@@ -119,6 +156,7 @@ function Get-ToggleItems {
     $add = {
         param([string]$Section, $Rule)
         $selector = Get-ToggleSelector -Section $Section -Item $Rule
+        Assert-ToggleRuleKeys -Section $Section -Rule $Rule -Selector $selector
         $id = if (Test-ToggleProperty $Rule 'id') { [string]$Rule['id'] } else { '' }
         $enabled = $true
         if (Test-ToggleProperty $Rule 'enabled') { $enabled = [bool]$Rule['enabled'] }
@@ -164,6 +202,10 @@ function Get-ToggleItems {
             & $add $section $rule
         }
     }
+    # The final Windows Update disable is a map, not a rule list. It still travels through the same
+    # switch machinery so `stock-like` can keep the update client reachable with one line.
+    $windowsUpdate = Get-ToggleProperty -Object $provision -Name 'windowsUpdate'
+    if ($null -ne $windowsUpdate) { & $add 'windowsUpdate' $windowsUpdate }
 
     $seen = @{}
     foreach ($item in $items) {

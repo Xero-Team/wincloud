@@ -18,7 +18,8 @@ foreach ($section in @('name', 'description', 'image', 'toggles', 'appx', 'featu
 }
 
 # Registry and provisioning are the image's purpose (graphical office/software-test box), not its
-# edition. Both files carrying them verbatim is deliberate; this is what keeps them from drifting.
+# edition. Both presets inherit them from presets/base.yaml; this asserts the merged result is
+# still identical, which is what a reader of either preset would assume.
 foreach ($section in @('image', 'toggles', 'capabilities', 'languages', 'registry', 'provision')) {
     $proJson = $pro[$section] | ConvertTo-Json -Depth 12 -Compress
     $ltscJson = $ltsc[$section] | ConvertTo-Json -Depth 12 -Compress

@@ -73,7 +73,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 $rules = @($config.registry | Where-Object { $_ })
 if ($rules.Count -eq 0) {
     Write-DesktopLog 'no per-user registry rules in provision.json, nothing to do'

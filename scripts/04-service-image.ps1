@@ -98,70 +98,9 @@ function Get-Section {
 
 <#
     reg.exe reports success when the write was accepted, not when the value landed where the preset
-    intended. Reading it back is the only way to catch a value that reg.exe silently coerced or a
-    key path that was created but not populated.
+    intended. The readback helpers live in Common.psm1 so 04 (write-time readback) and 07 (final
+    image re-check) share one implementation.
 #>
-function ConvertFrom-RegQueryOutput {
-    param([string[]]$Lines = @())
-    # Columns are separated by exactly four spaces; the data column is last and may contain spaces.
-    foreach ($line in $Lines) {
-        $match = [regex]::Match($line, '^\s+(?<name>.+?)\s{4}(?<type>REG_[A-Z_]+)\s{4}(?<data>.*)$')
-        if ($match.Success) {
-            return [pscustomobject]@{
-                name = $match.Groups['name'].Value
-                type = $match.Groups['type'].Value
-                data = $match.Groups['data'].Value.Trim()
-            }
-        }
-    }
-    return $null
-}
-
-function Get-RegistryReadback {
-    param(
-        [Parameter(Mandatory)][string]$KeyPath,
-        [string]$ValueName = ''
-    )
-    $arguments = @('query', $KeyPath)
-    if ($ValueName) { $arguments += @('/v', $ValueName) } else { $arguments += '/ve' }
-    $run = Invoke-Native -FilePath 'reg.exe' -ArgumentList $arguments -AllowFailure
-    if ($run.ExitCode -ne 0) { return $null }
-    return ConvertFrom-RegQueryOutput -Lines $run.Output
-}
-
-function Compare-RegistryData {
-    param(
-        [Parameter(Mandatory)][string]$RegType,
-        [Parameter(Mandatory)][AllowEmptyString()][string]$Expected,
-        [Parameter(Mandatory)][AllowEmptyString()][string]$Actual
-    )
-    $parseNumber = {
-        param([string]$Text)
-        $trimmed = $Text.Trim()
-        if ($trimmed -match '^0[xX]([0-9a-fA-F]+)$') { return [Convert]::ToInt64($matches[1], 16) }
-        return [int64]$trimmed
-    }
-    switch ($RegType) {
-        { $_ -in @('REG_DWORD', 'REG_QWORD') } {
-            try {
-                $left = & $parseNumber $Expected
-                $right = & $parseNumber $Actual
-            } catch {
-                return [pscustomobject]@{ ok = $false; detail = "unparseable numeric value (actual '$Actual')" }
-            }
-            return [pscustomobject]@{ ok = ($left -eq $right); detail = "actual $Actual, expected $Expected" }
-        }
-        { $_ -in @('REG_SZ', 'REG_EXPAND_SZ') } {
-            $ok = ($Actual -ceq $Expected)
-            return [pscustomobject]@{ ok = $ok; detail = "actual '$Actual', expected '$Expected'" }
-        }
-        default {
-            # MULTI_SZ and BINARY are not represented canonically by reg query; presence and type
-            # match are what can be asserted, so say so rather than pretending otherwise.
-            return [pscustomobject]@{ ok = $true; detail = "type verified only ($RegType)" }
-        }
-    }
-}
 
 function Get-PathBytes {
     param([Parameter(Mandatory)][string]$Path)
@@ -222,18 +161,6 @@ function Remove-ImagePath {
         $acl = Invoke-Native -FilePath 'icacls.exe' -ArgumentList @($Path) -AllowFailure
         foreach ($line in @($acl.Output)) { if ($line) { Write-Note "  acl: $line" } }
         return [pscustomobject]@{ removed = $false; bytes = 0; reset = $true }
-    }
-}
-
-function Convert-RegType {
-    param([Parameter(Mandatory)][string]$Type)
-    switch ($Type.ToLowerInvariant()) {
-        'string' { return 'REG_SZ' }        'expandstring' { return 'REG_EXPAND_SZ' }
-        'dword' { return 'REG_DWORD' }
-        'qword' { return 'REG_QWORD' }
-        'multistring' { return 'REG_MULTI_SZ' }
-        'binary' { return 'REG_BINARY' }
-        default { throw "Unsupported registry type in preset: $Type" }
     }
 }
 
@@ -528,6 +455,18 @@ $provisionConfig = [pscustomobject]@{
     tasks    = @(if ($provision -and (Test-Key -Object $provision -Key 'tasks')) {
             @($provision['tasks'] | Where-Object { Test-ToggleEnabled -Resolution $toggles -Section 'tasks' -Item $_ })
         } else { @() })
+    # FirstBoot runs this after the appx pass: Windows Update has to stay reachable until the
+    # language packs and the re-registered packages are done. The switch is resolved here, so a
+    # profile that turns it off (stock-like) produces a provision.json with no entry at all.
+    windowsUpdate = if ($provision -and (Test-Key -Object $provision -Key 'windowsUpdate')) {
+        $windowsUpdateRule = $provision['windowsUpdate']
+        if (Test-ToggleEnabled -Resolution $toggles -Section 'windowsUpdate' -Item $windowsUpdateRule) {
+            [pscustomobject]@{
+                disableAtEnd = $true
+                reason       = if (Test-Key -Object $windowsUpdateRule -Key 'reason') { [string]$windowsUpdateRule['reason'] } else { '' }
+            }
+        } else { $null }
+    } else { $null }
     firstBootApps = @($firstBootApps)
 }
 Write-JsonFile -Path (Join-Path $stagingDir 'provision.json') -InputObject $provisionConfig
@@ -759,11 +698,18 @@ try {
                 foreach ($entry in $group.Group) {
                     # Built before the switch check so a rule that is switched off still reports the
                     # cost it would have carried. A reader asking "why is this off" gets the answer
-                    # from the same record either way.
+                    # from the same record either way. hive/key/name/type/value are carried so
+                    # 07-verify can re-read the value from the final image without parsing the
+                    # human-readable label back apart.
                     $metadata = @{}
                     foreach ($field in @('risk', 'gain', 'cost')) {
                         if (Test-Key -Object $entry -Key $field) { $metadata[$field] = [string]$entry[$field] }
                     }
+                    $metadata['hive'] = $hiveName
+                    $metadata['key'] = [string]$entry['key']
+                    $metadata['type'] = [string]$entry['type']
+                    $metadata['value'] = [string]$entry['value']
+                    if (Test-Key -Object $entry -Key 'name') { $metadata['name'] = [string]$entry['name'] }
                     if (-not (Test-ToggleEnabled -Resolution $toggles -Section 'registry' -Item $entry)) {
                         $skippedLabel = "$hiveName\$([string]$entry['key'])" + $(if (Test-Key -Object $entry -Key 'name') { "\$($entry['name'])" } else { '' })
                         Add-Result $registryResults $skippedLabel 'skipped' "switched off by $(Get-ToggleDecision -Resolution $toggles -Section 'registry' -Item $entry)" -Metadata $metadata
@@ -913,7 +859,8 @@ try {
     # 46299037655 burned three builds on that difference, so the number is logged up front.
     $commitDrive = (Split-Path -Qualifier $mountDir).TrimEnd(':')
     $freeGb = $null
-    try { $freeGb = [math]::Round((Get-Volume -DriveLetter $commitDrive).SizeRemaining / 1GB, 1) } catch { }
+    try { $freeGb = [math]::Round((Get-Volume -DriveLetter $commitDrive).SizeRemaining / 1GB, 1) }
+    catch { Write-Detail "could not read free space on ${commitDrive}: $($_.Exception.Message)" }
     if ($null -ne $freeGb) { Write-Detail "free space on ${commitDrive}: $freeGb GB before commit" }
     # "The request is not supported" arrives before DISM touches the WIM when the mount is already
     # gone, so record what DISM thinks is mounted. One line here separates a lost mount from a
@@ -1010,6 +957,9 @@ Write-JsonFile -Path (Join-Path $reportDir 'service.json') -InputObject ([pscust
         reportedIn     = 'toggles.json'
     }
     image        = if ($imageConfig) { $imageConfig } else { $null }
+    # The release gate: 07-verify refuses a WIM whose Version is not on this list. Empty means the
+    # preset never declared a gate, which is recorded rather than guessed.
+    supportedBuilds = if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'supportedBuilds')) { @($imageConfig['supportedBuilds']) } else { @() }
     optimizeBoot = $bootOptimize
     wim          = [pscustomobject]@{ sizeBytes = (Get-Item -LiteralPath $wimPath).Length; sha256 = Get-Sha256 -Path $wimPath }
     servicedAt   = (Get-Date).ToUniversalTime().ToString('o')
@@ -1033,6 +983,33 @@ Write-Detail "wim size:   $(Get-SizeMb -Path $wimPath) MB"
 $noMatch = (Get-Count $appxResults 'no-match') + (Get-Count $capabilityResults 'no-match')
 if ($noMatch -gt 0) {
     Write-Note "$noMatch rule(s) matched nothing. That is expected for rules kept for other editions; review report/service.json before shipping."
+}
+
+# ---- no-match budget -----------------------------------------------------------------
+# The report's no-match column is the alarm for "the media layout changed", but the preset keeps
+# rules for other editions on purpose, so a raw non-zero count is noise. The budget is per section:
+# exceed it and the build stops here, where the reason is still in service.json, instead of shipping
+# an image whose removals silently did nothing.
+$noMatchBudget = if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'noMatchBudget')) { $imageConfig['noMatchBudget'] } else { $null }
+if ($noMatchBudget) {
+    $noMatchCounts = @{
+        appx         = (Get-Count $appxResults 'no-match')
+        features     = (Get-Count $featureResults 'no-match')
+        capabilities = (Get-Count $capabilityResults 'no-match')
+    }
+    $overBudget = New-Object System.Collections.ArrayList
+    foreach ($section in @('appx', 'features', 'capabilities')) {
+        if (-not (Test-Key -Object $noMatchBudget -Key $section)) { continue }
+        $limit = [int]$noMatchBudget[$section]
+        if ($noMatchCounts[$section] -gt $limit) {
+            [void]$overBudget.Add("$section=$($noMatchCounts[$section]) > $limit")
+        }
+    }
+    if ($overBudget.Count -gt 0) {
+        throw "no-match budget exceeded: $($overBudget -join ', '). The media layout changed; review report/service.json."
+    }
+    $budgetText = @($noMatchBudget.Keys | ForEach-Object { "$_<=$($noMatchBudget[$_])" }) -join ' '
+    Write-Detail "no-match budget: $budgetText"
 }
 
 # Every tolerated failure above (dism /AnalyzeComponentStore, dism /Optimize-Image, reg add,

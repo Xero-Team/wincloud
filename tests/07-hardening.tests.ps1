@@ -324,12 +324,23 @@ Write-Host "registry: write at $writeIndex, readback at $readIndex"
 $verify = Get-Content -LiteralPath (Join-Path $repo 'scripts/07-verify.ps1') -Raw
 if ($verify -notmatch "status -eq 'unverified'") { throw '07-verify does not fail on unverified registry values' }
 if ($verify -notmatch 'every registry value verified by readback') { throw '07-verify is missing the readback check' }
+# 04 records the raw hive/key/name/type/value, and 07 re-loads the committed hives and re-asserts
+# them: a value overwritten after the write session, or lost on commit, fails the build here.
+foreach ($needle in @('registry survives:', "status -eq 'set'", 'verify-hives', 'reg.exe')) {
+    if ($verify -notmatch [regex]::Escape($needle)) { throw "07-verify does not re-check the committed registry: missing $needle" }
+}
+$serviceMeta = @('hive', 'key', 'type', 'value')
+foreach ($field in $serviceMeta) {
+    if ($service -notmatch "\`$metadata\['$field'\]") { throw "04 does not record '$field' on registry results for the 07 re-check" }
+}
+Write-Host 'verify: the committed hives are re-loaded and every recorded rule re-asserted'
 
 # ---- readback logic, exercised for real ---------------------------------------------
-# These two functions are the part of 04 that can be wrong without any build failing, so extract
-# them from the script's AST (it cannot be dot-sourced on a non-Windows host) and run them.
+# These two functions are the part of the readback that can be wrong without any build failing,
+# so extract them from the module AST and run them (the module is imported above, and its copy is
+# the one both 04 and 07 use).
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    (Join-Path $repo 'scripts/04-service-image.ps1'), [ref]$null, [ref]$null)
+    (Join-Path $repo 'scripts/lib/Common.psm1'), [ref]$null, [ref]$null)
 $wanted = @('ConvertFrom-RegQueryOutput', 'Compare-RegistryData')
 $extracted = 0
 foreach ($function in $ast.FindAll({

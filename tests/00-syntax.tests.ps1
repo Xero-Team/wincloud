@@ -27,8 +27,8 @@ foreach ($file in $psFiles) {
     $tokens = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
     if ($errors -and $errors.Count -gt 0) {
-        foreach ($error in $errors) {
-            Write-Host ("  {0}:{1}: {2}" -f $file.FullName.Substring($repo.Length + 1), $error.Extent.StartLineNumber, $error.Message) -ForegroundColor Red
+        foreach ($parseError in $errors) {
+            Write-Host ("  {0}:{1}: {2}" -f $file.FullName.Substring($repo.Length + 1), $parseError.Extent.StartLineNumber, $parseError.Message) -ForegroundColor Red
         }
         [void]$failures.Add($file.Name)
     }
@@ -59,6 +59,29 @@ foreach ($file in $yamlFiles) {
 }
 
 # ---- preset shape --------------------------------------------------------------------
+# base.yaml is a fragment, not a preset: it carries no name, no appx and no features, and a build
+# that accepted it would produce an image with none of the media-specific rules. Every other file
+# in presets/ is a preset and must resolve to a complete document after inheritance.
+$basePath = Join-Path $repo 'presets/base.yaml'
+if (-not (Test-Path -LiteralPath $basePath)) {
+    Write-Host '  FAIL presets/base.yaml is missing' -ForegroundColor Red
+    [void]$failures.Add('preset:base')
+} else {
+    $base = Read-Preset -Path $basePath
+    if (Test-Key -Object $base -Key 'name') {
+        Write-Host '  FAIL presets/base.yaml declares a name: it is a fragment, not a preset' -ForegroundColor Red
+        [void]$failures.Add('preset:base-has-name')
+    }
+}
+foreach ($presetFile in @(Get-ChildItem -LiteralPath (Join-Path $repo 'presets') -File -Filter '*.yaml' | Where-Object { $_.Name -ne 'base.yaml' })) {
+    $document = Read-Preset -Path $presetFile.FullName
+    foreach ($section in @('name', 'image', 'appx', 'registry', 'provision')) {
+        if (-not (Test-Key -Object $document -Key $section)) {
+            Write-Host "  FAIL $($presetFile.Name) is missing section '$section' after inheritance" -ForegroundColor Red
+            [void]$failures.Add("preset:$($presetFile.Name):$section")
+        }
+    }
+}
 $presetPath = Join-Path $repo 'presets/pro.yaml'
 $preset = Read-Preset -Path $presetPath
 foreach ($section in @('name', 'image', 'registry', 'provision')) {
@@ -92,7 +115,6 @@ foreach ($file in $workflowFiles) {
     }
     Write-Host "  $($file.Name) references: $($calls -join ', ')"
 }
-$referenced = [regex]::Matches($workflow, '\./scripts/([0-9A-Za-z\-]+\.ps1)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 
 # ---- answer file template -------------------------------------------------------------
 # Both of these were found by actually booting the ISO in a VM, not by the pipeline: Setup
@@ -201,6 +223,48 @@ if (-not $packFn) {
     }
     if ($failures.Count -eq 0) { Write-Host '  oscdimg arguments: 8 entries, label attached, source then output' }
 }
+
+# ---- lint is wired, not just documented ----------------------------------------------
+# The settings file is only useful if CI actually runs it. A file that nobody invokes is the
+# "looks configured but is not" failure this repo rejects everywhere else.
+$lintSettings = Join-Path $repo 'PSScriptAnalyzerSettings.psd1'
+if (-not (Test-Path -LiteralPath $lintSettings)) {
+    Write-Host '  FAIL PSScriptAnalyzerSettings.psd1 is missing' -ForegroundColor Red
+    [void]$failures.Add('lint:no-settings')
+} else {
+    $lintConfig = Get-Content -LiteralPath $lintSettings -Raw
+    foreach ($rule in @('PSAvoidAssignmentToAutomaticVariable', 'PSUseDeclaredVarsMoreThanAssignments')) {
+        # These two are not excluded on purpose: they caught real bugs here (an assignment to
+        # $matches in Disable-WindowsUpdate.ps1 and dead variables in two tests).
+        if ($lintConfig -match [regex]::Escape($rule)) {
+            Write-Host "  FAIL the lint settings silently exclude $rule" -ForegroundColor Red
+            [void]$failures.Add("lint:excludes:$rule")
+        }
+    }
+    $validateWorkflow = Get-Content -LiteralPath (Join-Path $repo '.github/workflows/validate.yml') -Raw
+    if ($validateWorkflow -notmatch 'Invoke-ScriptAnalyzer' -or $validateWorkflow -notmatch 'PSScriptAnalyzerSettings\.psd1') {
+        Write-Host '  FAIL validate.yml does not run PSScriptAnalyzer with the repository settings' -ForegroundColor Red
+        [void]$failures.Add('lint:not-wired')
+    } else {
+        Write-Host '  lint: settings present and wired into validate.yml'
+    }
+}
+
+# ---- every release carries per-part checksums -----------------------------------------
+# The ISO is published as .7z volumes; a downloaded part cannot be verified against the ISO hash.
+# Both pipelines must write SHA256SUMS and attach it, or a buyer has no way to check the parts.
+foreach ($pipeline in @('build-image.yml', 'build-image-ltsc.yml')) {
+    $text = Get-Content -LiteralPath (Join-Path $workflowDir $pipeline) -Raw
+    if ($text -notmatch 'SHA256SUMS') {
+        Write-Host "  FAIL $pipeline does not publish a SHA256SUMS file" -ForegroundColor Red
+        [void]$failures.Add("release:no-sums:$pipeline")
+    }
+    if ($text -notmatch 'Get-FileHash' -or $text -notmatch '\$assets \+= \$sumsPath') {
+        Write-Host "  FAIL $pipeline does not hash the parts and attach the file" -ForegroundColor Red
+        [void]$failures.Add("release:sums-not-attached:$pipeline")
+    }
+}
+if ($failures.Count -eq 0) { Write-Host '  release: SHA256SUMS is written and attached in both pipelines' }
 
 if ($failures.Count -gt 0) {
     throw "syntax/shape validation failed: $($failures -join ', ')"

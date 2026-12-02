@@ -116,7 +116,7 @@ function Update-TerminalSettings {
         return
     }
     try {
-        $settings = ConvertFrom-Jsonc -Text (Get-Content -LiteralPath $settingsPath -Raw)
+        $settings = ConvertFrom-Jsonc -Text (Get-Content -LiteralPath $settingsPath -Raw -Encoding utf8)
     } catch {
         Write-ConfigLog "Windows Terminal settings could not be parsed, left alone: $($_.Exception.Message)"
         return
@@ -128,18 +128,18 @@ function Update-TerminalSettings {
         Write-ConfigLog "Windows Terminal already has a pwsh profile: $guid"
     } else {
         $guid = '{' + [guid]::NewGuid().ToString() + '}'
-        $profile = [pscustomobject]@{
+        $terminalProfile = [pscustomobject]@{
             guid        = $guid
             name        = 'PowerShell 7'
             commandline = $PwshPath
             hidden      = $false
         }
         if (-not $settings.profiles) {
-            $settings | Add-Member -NotePropertyName profiles -NotePropertyValue ([pscustomobject]@{ list = @($profile) })
+            $settings | Add-Member -NotePropertyName profiles -NotePropertyValue ([pscustomobject]@{ list = @($terminalProfile) })
         } elseif (-not $settings.profiles.list) {
-            $settings.profiles | Add-Member -NotePropertyName list -NotePropertyValue @($profile) -Force
+            $settings.profiles | Add-Member -NotePropertyName list -NotePropertyValue @($terminalProfile) -Force
         } else {
-            $settings.profiles.list = @($settings.profiles.list) + @($profile)
+            $settings.profiles.list = @($settings.profiles.list) + @($terminalProfile)
         }
         Write-ConfigLog "Windows Terminal profile added: $guid"
     }
@@ -288,7 +288,9 @@ function Register-OhMyPosh {
     if (-not (Test-Path -LiteralPath $profileDir)) {
         New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
     }
-    $existing = if (Test-Path -LiteralPath $profilePath) { Get-Content -LiteralPath $profilePath -Raw } else { '' }
+    # utf8 matches how the block is written below; reading it as ANSI would turn the BOM into
+    # stray characters and duplicate them on every re-run.
+    $existing = if (Test-Path -LiteralPath $profilePath) { Get-Content -LiteralPath $profilePath -Raw -Encoding utf8 } else { '' }
     if ($existing -match [regex]::Escape($begin)) {
         $existing = [regex]::Replace($existing, "(?s)$([regex]::Escape($begin)).*?$([regex]::Escape($end))", '').TrimEnd() + "`r`n"
     }
@@ -310,7 +312,7 @@ function Register-OhMyPosh {
     # when nothing else was in it.
     $legacyProfile = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\profile.ps1'
     if (Test-Path -LiteralPath $legacyProfile) {
-        $legacy = Get-Content -LiteralPath $legacyProfile -Raw
+        $legacy = Get-Content -LiteralPath $legacyProfile -Raw -Encoding utf8
         if ($legacy -match [regex]::Escape($begin)) {
             $stripped = [regex]::Replace($legacy, "(?s)$([regex]::Escape($begin)).*?$([regex]::Escape($end))", '').Trim()
             if ([string]::IsNullOrWhiteSpace($stripped)) {
@@ -488,7 +490,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 $shell = $config.shell
 if (-not $shell) {
     Write-ConfigLog 'no shell section in provision.json, nothing to configure'

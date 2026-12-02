@@ -47,9 +47,9 @@ function Get-WingetId {
 }
 
 # A command entry is either the command text or an object that adds retry options. Retrying exists
-# because some commands are refused while another component is busy rather than broken: DISM
-# refuses /Set-ReservedStorageState with 0x800F0978 while a servicing operation is running, and the
-# first logon is exactly when Windows Update installs its backlog.
+# because some commands are refused while another component is busy rather than broken, and a short
+# backoff covers that. Refusals that last as long as a servicing queue does not belong here: the
+# reserved-storage step polls for its own window in Disable-ReservedStorage.ps1 instead.
 function Get-CommandText {
     param($Entry)
     if ($Entry -is [string]) { return $Entry }
@@ -169,7 +169,79 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+# -Encoding utf8 is required, not cosmetic: 04 writes provision.json as UTF-8 and Windows PowerShell
+# 5.1 decodes Get-Content as ANSI by default, which turned the preset's Chinese reasons into
+# mojibake in Provision.log. Every script that reads the config does the same.
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
+
+# ---- resumable state ----------------------------------------------------------------
+# The completion marker only says "everything succeeded". When one step fails the marker stays
+# absent and the next run used to redo every earlier step, including Edge removal and the winget
+# installs. This file records each major step so a rerun skips what already landed. It is written
+# after every section; a successful run writes the marker, which makes the file irrelevant.
+$statePath = Join-Path (Split-Path -Parent $DoneMarker) 'provision-state.json'
+$stepState = @{}
+if (Test-Path -LiteralPath $statePath) {
+    try {
+        $loadedState = Get-Content -LiteralPath $statePath -Raw -Encoding utf8 | ConvertFrom-Json
+        foreach ($property in $loadedState.PSObject.Properties) {
+            if ($property.Name -ne 'schema' -and $property.Name -ne 'updatedAt') {
+                $stepState[$property.Name] = [string]$property.Value
+            }
+        }
+    } catch {
+        Write-ProvisionLog "state file unreadable, starting from scratch: $($_.Exception.Message)"
+    }
+}
+
+function Save-ProvisionState {
+    $payload = [ordered]@{ schema = 1; updatedAt = (Get-Date).ToString('o') }
+    foreach ($key in $stepState.Keys) { $payload[$key] = $stepState[$key] }
+    $payload | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $statePath -Encoding utf8
+}
+
+function Test-StepComplete {
+    param([string]$Name)
+    return ($stepState.ContainsKey($Name) -and $stepState[$Name] -eq 'ok')
+}
+
+# A section is marked ok only when it added no failure. The existing try/catch blocks stay inside
+# the body unchanged, so the failure names in the log are still the ones they always were.
+function Invoke-ProvisionSection {
+    param([string]$Name, [scriptblock]$Body)
+    if (Test-StepComplete $Name) {
+        Write-ProvisionLog "step already complete, skipping: $Name"
+        return
+    }
+    $before = $failures.Count
+    & $Body
+    $status = if ($failures.Count -eq $before) { 'ok' } else { 'failed' }
+    $stepState[$Name] = $status
+    Save-ProvisionState
+    Write-ProvisionLog "step ${Name}: $status"
+}
+
+# ---- rollback snapshot --------------------------------------------------------------
+# Capture what the first boot is about to change before it changes it. Build-time registry edits
+# are already baked into the image and cannot be undone here; the snapshot covers the live steps
+# (services, tasks, per-user values), which is the part a rerun or a person can restore.
+$rollbackScript = Join-Path (Split-Path -Parent $ConfigPath) 'Save-RollbackState.ps1'
+Invoke-ProvisionSection -Name 'rollback' -Body {
+    if (-not (Test-Path -LiteralPath $rollbackScript)) {
+        Write-ProvisionLog 'rollback snapshot script is missing, continuing without one'
+        return
+    }
+    try {
+        & $rollbackScript -ConfigPath $ConfigPath -LogPath $LogPath
+        if (-not $?) {
+            Write-ProvisionLog 'rollback snapshot reported failures, see log above'
+            [void]$failures.Add('rollback')
+        }
+    } catch {
+        Write-ProvisionLog "rollback snapshot threw: $($_.Exception.Message)"
+        [void]$failures.Add('rollback')
+    }
+}
 
 # ---- per-user settings and desktop ---------------------------------------------------
 # provision.json carries only the preset's `user`-hive rules. 04-service-image already wrote them
@@ -177,6 +249,7 @@ $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 # of them, so they are re-applied to the account that exists - and the desktop is repainted, which
 # the script also handles. See provision/Configure-Desktop.ps1.
 $desktopScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Desktop.ps1'
+Invoke-ProvisionSection -Name 'desktop' -Body {
 if ((Test-Path -LiteralPath $desktopScript) -and @($config.registry).Count -gt 0) {
     Write-ProvisionLog '--- desktop configuration ---'
     try {
@@ -190,11 +263,13 @@ if ((Test-Path -LiteralPath $desktopScript) -and @($config.registry).Count -gt 0
         [void]$failures.Add('desktop')
     }
 }
+}
 
 # ---- languages ----------------------------------------------------------------------
 # The packs are installed into the image at build time; this step proves they are there and puts
 # them on the user's language list with the preset's default first. See Configure-Languages.ps1.
 $languageScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Languages.ps1'
+Invoke-ProvisionSection -Name 'languages' -Body {
 if ((Test-Path -LiteralPath $languageScript) -and $config.languages) {
     Write-ProvisionLog '--- language configuration ---'
     try {
@@ -208,8 +283,10 @@ if ((Test-Path -LiteralPath $languageScript) -and $config.languages) {
         [void]$failures.Add('languages')
     }
 }
+}
 
 # ---- winget ------------------------------------------------------------------------
+Invoke-ProvisionSection -Name 'winget' -Body {
 $wingetPackages = @($config.winget | Where-Object { $_ })
 $winget = $null
 if ($wingetPackages.Count -gt 0) {
@@ -250,9 +327,11 @@ foreach ($package in $wingetPackages) {
         [void]$failures.Add("winget:$id")
     }
 }
+}
 
 # ---- offline installers ------------------------------------------------------------
 # These are embedded in the image, so they install with no network access.
+Invoke-ProvisionSection -Name 'offline' -Body {
 foreach ($item in @($config.offline)) {
     if (-not $item) { continue }
     # run:false entries are shipped for later use (RAMMap is driven by a scheduled task), not
@@ -289,11 +368,13 @@ foreach ($item in @($config.offline)) {
         [void]$failures.Add("offline:$label")
     }
 }
+}
 
 # ---- Edge removal ---------------------------------------------------------------------
 # Before the access and shell steps: removal drives Edge's own setup.exe, which restarts shell
 # processes, and nothing after this point should race with that.
 $edgeScript = Join-Path (Split-Path -Parent $ConfigPath) 'Remove-Edge.ps1'
+Invoke-ProvisionSection -Name 'edge' -Body {
 if ((Test-Path -LiteralPath $edgeScript) -and $config.edge -and $config.edge.remove) {
     Write-ProvisionLog '--- Edge removal ---'
     try {
@@ -307,11 +388,13 @@ if ((Test-Path -LiteralPath $edgeScript) -and $config.edge -and $config.edge.rem
         [void]$failures.Add('edge')
     }
 }
+}
 
 # ---- OneDrive removal -----------------------------------------------------------------
 # Right after Edge: both are vendor uninstallers that a user could otherwise be prompted to run,
 # and both are quick. Nothing later depends on either being present.
 $oneDriveScript = Join-Path (Split-Path -Parent $ConfigPath) 'Remove-OneDrive.ps1'
+Invoke-ProvisionSection -Name 'onedrive' -Body {
 if ((Test-Path -LiteralPath $oneDriveScript) -and $config.onedrive -and $config.onedrive.remove) {
     Write-ProvisionLog '--- OneDrive removal ---'
     try {
@@ -325,11 +408,13 @@ if ((Test-Path -LiteralPath $oneDriveScript) -and $config.onedrive -and $config.
         [void]$failures.Add('onedrive')
     }
 }
+}
 
 # ---- remote access and privilege escalation -----------------------------------------
 # Before the shell step: OpenSSH Server creates HKLM\SOFTWARE\OpenSSH, which Configure-Shell
 # writes DefaultShell into.
 $accessScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Access.ps1'
+Invoke-ProvisionSection -Name 'access' -Body {
 if ((Test-Path -LiteralPath $accessScript) -and ($config.features -or $config.sudo)) {
     Write-ProvisionLog '--- access configuration ---'
     try {
@@ -343,10 +428,12 @@ if ((Test-Path -LiteralPath $accessScript) -and ($config.features -or $config.su
         [void]$failures.Add('access')
     }
 }
+}
 
 # ---- shell, prompt and git defaults -------------------------------------------------
 # Runs after the packages above so pwsh, coreutils, oh-my-posh and git exist on disk.
 $configureScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Shell.ps1'
+Invoke-ProvisionSection -Name 'shell' -Body {
 if ((Test-Path -LiteralPath $configureScript) -and $config.shell) {
     Write-ProvisionLog '--- shell configuration ---'
     try {
@@ -362,10 +449,12 @@ if ((Test-Path -LiteralPath $configureScript) -and $config.shell) {
 } elseif (-not $config.shell) {
     Write-ProvisionLog 'no shell section configured, skipping'
 }
+}
 
 # ---- PowerToys ----------------------------------------------------------------------
 # After the winget step: the DSC binary lives in the installed package.
 $powerToysScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-PowerToys.ps1'
+Invoke-ProvisionSection -Name 'powertoys' -Body {
 if ((Test-Path -LiteralPath $powerToysScript) -and $config.powerToys) {
     Write-ProvisionLog '--- PowerToys configuration ---'
     try {
@@ -379,9 +468,11 @@ if ((Test-Path -LiteralPath $powerToysScript) -and $config.powerToys) {
         [void]$failures.Add('powertoys')
     }
 }
+}
 
 # ---- memory -------------------------------------------------------------------------
 $memoryScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Memory.ps1'
+Invoke-ProvisionSection -Name 'memory' -Body {
 if ((Test-Path -LiteralPath $memoryScript) -and $config.memory) {
     Write-ProvisionLog '--- memory configuration ---'
     try {
@@ -395,11 +486,13 @@ if ((Test-Path -LiteralPath $memoryScript) -and $config.memory) {
         [void]$failures.Add('memory')
     }
 }
+}
 
 # ---- network stack tuning -----------------------------------------------------------
 # Last before the free-form commands: the per-adapter Nagle flags need live interfaces, which
 # only exist once the machine has booted.
 $networkScript = Join-Path (Split-Path -Parent $ConfigPath) 'Configure-Network.ps1'
+Invoke-ProvisionSection -Name 'network' -Body {
 if ((Test-Path -LiteralPath $networkScript) -and $config.network) {
     Write-ProvisionLog '--- network configuration ---'
     try {
@@ -413,6 +506,7 @@ if ((Test-Path -LiteralPath $networkScript) -and $config.network) {
         [void]$failures.Add('network')
     }
 }
+}
 
 # ---- scheduled tasks ------------------------------------------------------------------
 # Offline edits of Windows\System32\Tasks would mean writing an undocumented binary format, and
@@ -421,6 +515,7 @@ if ((Test-Path -LiteralPath $networkScript) -and $config.network) {
 # Enable-ScheduledTask, so this stays a first-boot step rather than a build-time prune.
 # A name that this build does not ship is logged and skipped: task names move between releases,
 # and a hard failure here would mark an otherwise good machine as failed.
+Invoke-ProvisionSection -Name 'tasks' -Body {
 foreach ($taskName in @($config.tasks)) {
     if (-not $taskName) { continue }
     $taskPath = Split-Path -Parent $taskName
@@ -439,8 +534,10 @@ foreach ($taskName in @($config.tasks)) {
         [void]$failures.Add("task:$taskName")
     }
 }
+}
 
 # ---- commands ----------------------------------------------------------------------
+Invoke-ProvisionSection -Name 'commands' -Body {
 foreach ($entry in @($config.commands)) {
     if (-not $entry) { continue }
     $command = Get-CommandText $entry
@@ -469,6 +566,7 @@ foreach ($entry in @($config.commands)) {
     }
     if (-not $succeeded) { [void]$failures.Add("command:$command") }
 }
+}
 
 # ---- packages Windows Update re-installs --------------------------------------------
 # Last, and only for the appx rules the preset marks firstBoot. Removing a provisioned package does
@@ -477,6 +575,7 @@ foreach ($entry in @($config.commands)) {
 # registered again. Running after the commands also gives those deployments time to land, because
 # a removal that races one is refused rather than queued.
 $reinstalledScript = Join-Path (Split-Path -Parent $ConfigPath) 'Remove-ReinstalledApps.ps1'
+Invoke-ProvisionSection -Name 'reinstalledApps' -Body {
 if ((Test-Path -LiteralPath $reinstalledScript) -and @($config.firstBootApps).Count -gt 0) {
     Write-ProvisionLog '--- re-installed appx packages ---'
     try {
@@ -489,6 +588,32 @@ if ((Test-Path -LiteralPath $reinstalledScript) -and @($config.firstBootApps).Co
         Write-ProvisionLog "re-installed appx removal threw: $($_.Exception.Message)"
         [void]$failures.Add('reinstalledApps')
     }
+}
+}
+
+# ---- Windows Update off for good ---------------------------------------------------
+# This is deliberately the last step. The language packs are Features on Demand with no payload in
+# the image, and the re-installed appx pass above only works after Windows Update has delivered its
+# newer packages. Turning the client off before either of those leaves the machine half-configured.
+# The script closes the services, the AU/UX policies and the UpdateOrchestrator tasks, then reads
+# each one back; a single reachable entry point makes it exit 1 and this step is recorded as failed.
+if ($config.windowsUpdate -and $config.windowsUpdate.disableAtEnd) {
+Invoke-ProvisionSection -Name 'windowsUpdate' -Body {
+    $updateScript = Join-Path (Split-Path -Parent $ConfigPath) 'Disable-WindowsUpdate.ps1'
+    Write-ProvisionLog '--- Windows Update off ---'
+    if (-not (Test-Path -LiteralPath $updateScript)) {
+        Write-ProvisionLog "Windows Update disable script is missing: $updateScript"
+        [void]$failures.Add('windowsUpdate')
+    } else {
+        $updateOutput = & $updateScript 2>&1
+        $updateCode = $LASTEXITCODE
+        $updateOutput | ForEach-Object { Write-ProvisionLog "  $_" }
+        if ($updateCode -ne 0) {
+            Write-ProvisionLog "Windows Update disable exited with code $updateCode"
+            [void]$failures.Add('windowsUpdate')
+        }
+    }
+}
 }
 
 # ---- completion --------------------------------------------------------------------

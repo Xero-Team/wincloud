@@ -47,7 +47,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 if (-not $config.languages) {
     Write-LanguageLog 'no languages section in provision.json, nothing to do'
     exit 0

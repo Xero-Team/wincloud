@@ -1,0 +1,72 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Local harness for first-boot resumability, the rollback snapshot and the post-install health check.
+.DESCRIPTION
+    These are the parts of first boot that only matter after something went wrong: a rerun should
+    skip the steps that already landed, the pre-change state should be recoverable, and a person
+    should be able to ask the installed machine whether the provisioning actually stuck. Nothing here
+    needs Windows; the scripts run on the target and this asserts their wiring.
+#>
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$repo = Split-Path -Parent $PSScriptRoot
+$firstBoot = Get-Content -LiteralPath (Join-Path $repo 'provision/FirstBoot.ps1') -Raw
+
+# ---- resumable state -----------------------------------------------------------------
+foreach ($needle in @('provision-state.json', 'Save-ProvisionState', 'Test-StepComplete', 'Invoke-ProvisionSection')) {
+    if (-not $firstBoot.Contains($needle)) {
+        throw "FirstBoot.ps1 does not implement the resumable state layer: missing $needle"
+    }
+}
+# Every expensive or irreversible section has to go through the wrapper, or a rerun repeats it.
+foreach ($section in @('rollback', 'desktop', 'languages', 'winget', 'offline', 'edge', 'onedrive',
+        'access', 'shell', 'powertoys', 'memory', 'network', 'tasks', 'commands', 'reinstalledApps', 'windowsUpdate')) {
+    if ($firstBoot -notmatch "Invoke-ProvisionSection -Name '$section'") {
+        throw "FirstBoot.ps1 does not record the '$section' section in the state file"
+    }
+}
+Write-Host 'first boot: every section is resumable through provision-state.json'
+
+# ---- rollback snapshot ---------------------------------------------------------------
+$rollbackPath = Join-Path $repo 'provision/Save-RollbackState.ps1'
+if (-not (Test-Path -LiteralPath $rollbackPath)) { throw 'provision/Save-RollbackState.ps1 is missing' }
+$rollback = Get-Content -LiteralPath $rollbackPath -Raw
+foreach ($needle in @('services.json', 'tasks.json', 'registry.json', 'README.txt', 'Enable-ScheduledTask')) {
+    if (-not $rollback.Contains($needle)) {
+        throw "Save-RollbackState.ps1 does not capture the $needle state"
+    }
+}
+# The snapshot must run before the first change, not after it.
+$rollbackIndex = $firstBoot.IndexOf("Invoke-ProvisionSection -Name 'rollback'")
+$desktopIndex = $firstBoot.IndexOf("Invoke-ProvisionSection -Name 'desktop'")
+if ($rollbackIndex -lt 0 -or $desktopIndex -lt 0 -or $rollbackIndex -gt $desktopIndex) {
+    throw 'the rollback snapshot does not run before the desktop configuration'
+}
+Write-Host 'first boot: rollback snapshot runs before the first change'
+
+# ---- health check --------------------------------------------------------------------
+$healthPath = Join-Path $repo 'provision/Test-Provision.ps1'
+if (-not (Test-Path -LiteralPath $healthPath)) { throw 'provision/Test-Provision.ps1 is missing' }
+$health = Get-Content -LiteralPath $healthPath -Raw
+foreach ($needle in @('wuauserv', 'Get-ScheduledTask', 'Get-ItemProperty', 'winget list', 'Get-WinUserLanguageList')) {
+    if (-not $health.Contains($needle)) {
+        throw "Test-Provision.ps1 does not verify $needle"
+    }
+}
+if ($health -notmatch 'exit 1' -or $health -notmatch 'exit 0') {
+    throw 'Test-Provision.ps1 does not report drift through its exit code'
+}
+Write-Host 'health check: services, tasks, registry, winget and languages are read back'
+
+# ---- the build ships both -------------------------------------------------------------
+$verify = Get-Content -LiteralPath (Join-Path $repo 'scripts/07-verify.ps1') -Raw
+foreach ($script in @('Save-RollbackState.ps1', 'Test-Provision.ps1')) {
+    if ($verify -notmatch [regex]::Escape("$script embedded")) {
+        throw "07-verify.ps1 does not assert that $script shipped"
+    }
+}
+Write-Host 'build: both scripts are embedded and checked'
+
+Write-Host "`nALL FIRST-BOOT STATE CHECKS PASSED"

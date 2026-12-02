@@ -281,5 +281,16 @@ jobs:
           $assets += (Join-Path $env:BUILD_ROOT 'out\manifest.json')
           $assets += (Join-Path $env:BUILD_ROOT 'report\report.md')
 
+          # The release is downloaded as many .7z volumes, so a buyer needs a checksum per volume
+          # before reassembling. manifest.json carries the ISO hash, not the parts; SHA256SUMS
+          # carries the parts. Both travel with the release.
+          $sumsPath = Join-Path $partsDir 'SHA256SUMS'
+          $sumLines = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            "{0}  {1}" -f $hash, (Split-Path -Leaf $asset)
+          }
+          $sumLines | Set-Content -LiteralPath $sumsPath -Encoding utf8
+          $assets += $sumsPath
+
           gh release create $tag @assets --title "Windows $($env:WCB_RELEASE) $($env:WCB_EDITION) ($((Get-Date).ToString('yyyy-MM-dd')))" --notes-file (Join-Path $env:BUILD_ROOT 'report\report.md')
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

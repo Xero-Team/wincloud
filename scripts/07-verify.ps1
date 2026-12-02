@@ -114,6 +114,10 @@ try {
     Add-Check -Name 'Remove-OneDrive.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Remove-OneDrive.ps1'))
     Add-Check -Name 'Configure-Desktop.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Desktop.ps1'))
     Add-Check -Name 'Configure-Languages.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Configure-Languages.ps1'))
+    Add-Check -Name 'Disable-ReservedStorage.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Disable-ReservedStorage.ps1'))
+    Add-Check -Name 'Disable-WindowsUpdate.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Disable-WindowsUpdate.ps1'))
+    Add-Check -Name 'Save-RollbackState.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Save-RollbackState.ps1'))
+    Add-Check -Name 'Test-Provision.ps1 embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'Test-Provision.ps1'))
     Add-Check -Name 'provision.json embedded' -Passed (Test-Path -LiteralPath (Join-Path $payloadDir 'provision.json'))
 
     # The desktop asset is referenced by the WallPaper registry value, so a build that wrote the
@@ -182,6 +186,15 @@ try {
         $counts = "winget=$(@($embedded.winget).Count) offline=$(@($embedded.offline).Count) commands=$(@($embedded.commands).Count)"
         Add-Check -Name 'provision.json parses' -Passed $true -Detail $counts
 
+        # The toolset is the part of provisioning a person notices missing first: a first boot that
+        # installed nothing still leaves a working desktop. Name the command-line tools explicitly,
+        # so the report says which one is absent instead of only counting entries.
+        $wingetIds = @($embedded.winget | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_.id } })
+        $toolset = @('sxyazi.yazi', 'sharkdp.bat', 'eza-community.eza', 'jqlang.jq', 'dbrgn.tealdeer')
+        $missingTools = @($toolset | Where-Object { $wingetIds -notcontains $_ })
+        $toolsetDetail = if ($missingTools.Count -eq 0) { "$($toolset.Count) tools queued" } else { "missing: $($missingTools -join ', ')" }
+        Add-Check -Name 'toolset queued for first boot' -Passed ($missingTools.Count -eq 0) -Detail $toolsetDetail
+
         if ($embedded.shell) {
             $shellBits = @()
             if ($embedded.shell.ohMyPosh) { $shellBits += 'oh-my-posh' }
@@ -199,6 +212,7 @@ try {
         if ($embedded.memory) { $accessBits += "pagefile=$($embedded.memory.pagefile.mode)" }
         if ($embedded.network) { $accessBits += "network=$(@($embedded.network.PSObject.Properties).Count) groups" }
         if ($embedded.edge) { $accessBits += "edge=$($embedded.edge.file)" }
+        if ($embedded.windowsUpdate) { $accessBits += "windowsUpdate=$($embedded.windowsUpdate.disableAtEnd)" }
         Add-Check -Name 'access configuration embedded' -Passed ($accessBits.Count -gt 0) -Detail ($accessBits -join ' ')
 
         # A configured removal whose payload did not ship would fail at first logon, after the
@@ -229,6 +243,18 @@ try {
 
     $imageInfo = Get-WindowsImage -ImagePath $wimPath -Index 1
 
+    # Release gate: the preset declares which media this rule set was reviewed against. Fido's
+    # `-Rel Latest` will otherwise deliver a new build and every rule can silently stop matching.
+    $supportedBuilds = if (@($service.PSObject.Properties.Name) -contains 'supportedBuilds') { @($service.supportedBuilds) } else { @() }
+    if ($supportedBuilds.Count -gt 0) {
+        $actualVersion = [string]$imageInfo.Version
+        $buildKey = (($actualVersion -split '\.') | Select-Object -First 3) -join '.'
+        $supported = ($supportedBuilds -contains $actualVersion) -or ($supportedBuilds -contains $buildKey)
+        Add-Check -Name "image build is supported ($($supportedBuilds -join ', '))" -Passed $supported -Detail "version=$actualVersion"
+    } else {
+        Write-Note 'no supportedBuilds in service.json: the media version was not gated'
+    }
+
     # Language packs are installed offline from the FoD ISO, so a missing cab or a booted servicing
     # stack is recorded rather than thrown: the report names the capability, and the check below
     # turns any recorded failure into a build failure.
@@ -244,6 +270,60 @@ try {
     }
     Add-Check -Name 'no language pack failed to install' -Passed ($languageFailed.Count -eq 0) `
         -Detail (($languageFailed | ForEach-Object { "$($_.rule): $($_.detail)" }) -join '; ')
+
+    # ---- final registry re-check ------------------------------------------------------
+    # 04 reads every value back in the same mount session it wrote it in. That catches a coerced
+    # value, not a value that was later overwritten or lost on commit. Re-load the committed hives
+    # from the serviced image and re-assert the recorded rules. The mount is read-only, so the
+    # hive files are copied out first: reg load needs a writable file.
+    $regRules = @($service.registry | Where-Object { $_.status -eq 'set' })
+    if ($regRules.Count -gt 0) {
+        $hiveFiles = @{
+            software = 'Windows\System32\config\SOFTWARE'
+            system   = 'Windows\System32\config\SYSTEM'
+            default  = 'Windows\System32\config\DEFAULT'
+            user     = 'Users\Default\NTUSER.DAT'
+        }
+        $hiveScratch = Join-Path $BuildRoot 'verify-hives'
+        if (Test-Path -LiteralPath $hiveScratch) { Remove-Item -LiteralPath $hiveScratch -Recurse -Force }
+        New-Directory -Path $hiveScratch
+        try {
+            foreach ($group in ($regRules | Group-Object { ([string]$_.hive).ToLowerInvariant() })) {
+                $hiveName = $group.Name
+                if (-not $hiveFiles.ContainsKey($hiveName)) {
+                    Add-Check -Name "registry re-check: hive $hiveName" -Passed $false -Detail 'unknown hive in service.json'
+                    continue
+                }
+                $hiveCopy = Join-Path $hiveScratch "$hiveName.dat"
+                Copy-Item -LiteralPath (Join-Path $verifyDir $hiveFiles[$hiveName]) -Destination $hiveCopy -Force
+                $hiveKey = 'WCV_' + $hiveName.ToUpperInvariant()
+                Invoke-Native -FilePath 'reg.exe' -ArgumentList @('load', "HKLM\$hiveKey", $hiveCopy) | Out-Null
+                try {
+                    foreach ($rule in $group.Group) {
+                        $regType = Convert-RegType -Type ([string]$rule.type)
+                        $valueName = if (@($rule.PSObject.Properties.Name) -contains 'name') { [string]$rule.name } else { '' }
+                        $keyPath = "HKLM\$hiveKey\$([string]$rule.key)"
+                        $readback = Get-RegistryReadback -KeyPath $keyPath -ValueName $valueName
+                        $label = "$hiveName\$([string]$rule.key)" + $(if ($valueName) { "\$valueName" } else { '' })
+                        if (-not $readback) {
+                            Add-Check -Name "registry survives: $label" -Passed $false -Detail 'value absent from the committed hive'
+                            continue
+                        }
+                        if ($readback.type -ne $regType) {
+                            Add-Check -Name "registry survives: $label" -Passed $false -Detail "type is $($readback.type), expected $regType"
+                            continue
+                        }
+                        $verdict = Compare-RegistryData -RegType $regType -Expected ([string]$rule.value) -Actual $readback.data
+                        Add-Check -Name "registry survives: $label" -Passed $verdict.ok -Detail $verdict.detail
+                    }
+                } finally {
+                    Invoke-Native -FilePath 'reg.exe' -ArgumentList @('unload', "HKLM\$hiveKey") -AllowFailure | Out-Null
+                }
+            }
+        } finally {
+            if (Test-Path -LiteralPath $hiveScratch) { Remove-Item -LiteralPath $hiveScratch -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
 } finally {
     if ($mounted) {
         Dismount-WindowsImage -Path $verifyDir -Discard | Out-Null

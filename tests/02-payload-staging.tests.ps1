@@ -16,10 +16,10 @@ foreach ($rule in $offlineRules) {
     $name = [string]$rule['name']
     $url = if (Test-Key -Object $rule -Key 'url') { [string]$rule['url'] } else { '' }
     $fileName = if (Test-Key -Object $rule -Key 'file') { [string]$rule['file'] } else { Split-Path -Leaf ([System.Uri]$url).AbsolutePath }
-    $args = @(if (Test-Key -Object $rule -Key 'args') { $rule['args'] } else { @() })
+    $argList = @(if (Test-Key -Object $rule -Key 'args') { $rule['args'] } else { @() })
     $sha = if (Test-Key -Object $rule -Key 'sha256') { [string]$rule['sha256'] } else { '' }
     $isInstaller = -not ((Test-Key -Object $rule -Key 'run') -and $rule['run'] -eq $false)
-    Write-Host ("  {0,-14} file={1,-28} pinned={2,-5} run={3,-5} args={4}" -f $name, $fileName, [bool]$sha, $isInstaller, ($args -join ' '))
+    Write-Host ("  {0,-14} file={1,-28} pinned={2,-5} run={3,-5} args={4}" -f $name, $fileName, [bool]$sha, $isInstaller, ($argList -join ' '))
     if (-not $fileName) { throw "entry $name produced no file name" }
     if ($url -notmatch '^https://') { throw "entry $name has a non-https url: $url" }
     # Only entries that get executed need silent-install arguments.

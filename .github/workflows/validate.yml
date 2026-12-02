@@ -22,6 +22,19 @@ jobs:
         shell: pwsh
         run: Install-Module powershell-yaml -RequiredVersion 0.4.7 -Scope CurrentUser -Force
 
+      # PSScriptAnalyzer catches the class of mistake the parser does not: an assignment to an
+      # automatic variable, a `$null` comparison, a variable read before it is set. The settings
+      # file documents every rule this repository deliberately does not follow.
+      - name: Lint PowerShell
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+          $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1)
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table RuleName, ScriptName, Line, Message -AutoSize | Out-String | Write-Host
+            throw "$($findings.Count) PSScriptAnalyzer finding(s)"
+          }
+
       - name: Run test suite
         shell: pwsh
         run: ./tests/run-all.ps1

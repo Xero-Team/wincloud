@@ -35,7 +35,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 $failures = New-Object System.Collections.ArrayList
 
 Write-AccessLog '=== access configuration start ==='
@@ -220,6 +220,7 @@ if ($config.sudo -and $config.sudo.enabled) {
     } else {
         try {
             $output = & $sudoPath config --enable $mode 2>&1
+            $exitCode = $LASTEXITCODE
             Write-AccessLog "sudo config --enable $mode : $($output -join ' ')"
             $registry = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Sudo' -ErrorAction SilentlyContinue
             if ($registry) {
@@ -227,8 +228,7 @@ if ($config.sudo -and $config.sudo.enabled) {
             } else {
                 Write-AccessLog 'sudo registry key not found after configuration'
             }
-            $check = & $sudoPath config --enable $mode 2>&1
-            if ($LASTEXITCODE -ne 0) { throw "sudo config exited with $LASTEXITCODE" }
+            if ($exitCode -ne 0) { throw "sudo config exited with $exitCode" }
         } catch {
             Write-AccessLog "sudo configuration failed: $($_.Exception.Message)"
             [void]$failures.Add('sudo')

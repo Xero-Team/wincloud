@@ -63,7 +63,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 if (-not $config.edge -or $config.edge.remove -ne $true) {
     Write-EdgeLog 'edge removal not configured, nothing to do'
     exit 0

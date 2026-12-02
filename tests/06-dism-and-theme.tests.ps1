@@ -51,35 +51,47 @@ $provisionCommandText = @($provisionCommands | ForEach-Object { Get-ProvisionCom
 if (-not ($provisionCommandText | Where-Object { $_ -match '^reagentc\s+/disable' })) { throw 'provision.commands should disable WinRE at first boot' }
 # Reserved storage can only be switched off online: DISM documents /Set-ReservedStorageState as
 # "Only supported for online Windows images", so a mounted-image call would be rejected (Error 87).
-# It also fails with 0x800F0975 while Windows Update is putting updates into reserved storage
-# (measured 2026-12-01: "This operation is not supported when reserved storage is in use. Please wait
-# for any servicing operations to complete"), and the whole first boot is one long servicing window,
-# so retries alone never caught an idle moment. Clearing ReserveManager\ActiveScenario first is what
-# VMware/AWS document for that exact error code; the retry entry stays for the residual busy case.
-$reservedStorage = @($provisionCommands | Where-Object { (Get-ProvisionCommandText $_) -match 'Set-ReservedStorageState\s+/State:Disabled' })
-if ($reservedStorage.Count -eq 0) {
-    throw 'provision.commands should disable reserved storage; it cannot be done offline'
+# It is also refused with 0x800F0978 while a servicing operation holds the reserve ("This operation
+# is not supported when reserved storage is in use. Please wait for any servicing operations to
+# complete"), and the whole first logon is one long servicing window - measured 2026-12-02 on
+# 2026.12.02.28: eight attempts 45 seconds apart were all refused at 04:10, ReserveManager\
+# ActiveScenario read 0 throughout that window (clearing it first changed nothing), and the same
+# call succeeded on the same machine once it went idle. A fixed retry count therefore cannot work;
+# the step polls until DISM accepts the call. It also runs last: the wait can be hours, and the
+# commands before it are seconds of work.
+$reservedStorage = @($provisionCommandText | Where-Object { $_ -match 'Disable-ReservedStorage\.ps1' })
+if ($reservedStorage.Count -ne 1) {
+    throw 'provision.commands should disable reserved storage exactly once; it cannot be done offline'
 }
-$scenarioResetIndex = -1
-for ($i = 0; $i -lt $provisionCommandText.Count; $i++) {
-    if ($provisionCommandText[$i] -match 'ReserveManager.*/v\s+ActiveScenario\s+/t\s+REG_DWORD\s+/d\s+0') {
-        $scenarioResetIndex = $i
-        break
+if ($provisionCommandText[-1] -ne $reservedStorage[0]) {
+    throw 'the reserved storage step must run last: it waits for the servicing stack to go idle'
+}
+if ($provisionCommandText -match 'ActiveScenario') {
+    throw 'the ActiveScenario write is a measured no-op: DISM refused for the whole window while it read 0'
+}
+if ($provisionCommandText -match 'Set-ReservedStorageState') {
+    throw 'the DISM call belongs in Disable-ReservedStorage.ps1, which waits for an idle window first'
+}
+$reservedScriptPath = Join-Path $repo 'provision/Disable-ReservedStorage.ps1'
+if (-not (Test-Path -LiteralPath $reservedScriptPath)) {
+    throw 'provision/Disable-ReservedStorage.ps1 is missing: nothing turns reserved storage off'
+}
+$reservedScript = Get-Content -LiteralPath $reservedScriptPath -Raw
+foreach ($needle in @('/Set-ReservedStorageState', '/State:Disabled', '/English', 'Start-Sleep', 'TimeoutMinutes')) {
+    if (-not $reservedScript.Contains($needle)) {
+        throw "Disable-ReservedStorage.ps1 lost $needle, so a busy servicing stack fails the run"
     }
 }
-if ($scenarioResetIndex -lt 0) {
-    throw 'provision.commands should clear ReserveManager\ActiveScenario before disabling reserved storage'
+# Idempotent and verified: two queries on a machine that already has it off, and the state is read
+# back after the write instead of trusting DISM's exit code.
+if ($reservedScript -notmatch 'Test-ReservedStorageDisabled') {
+    throw 'Disable-ReservedStorage.ps1 does not read the state back'
 }
-$disableIndex = $provisionCommandText.IndexOf('DISM.exe /Online /Set-ReservedStorageState /State:Disabled')
-if ($disableIndex -lt 0 -or $disableIndex -lt $scenarioResetIndex) {
-    throw 'the active scenario must be cleared before DISM disables reserved storage'
+if ($reservedScript -notmatch 'Reserved storage is disabled') {
+    throw 'Disable-ReservedStorage.ps1 cannot tell a disabled reserve apart from an enabled one'
 }
-$reservedStorageEntry = $reservedStorage[0]
-if ($reservedStorageEntry -is [string]) {
-    throw 'reserved storage command must be an object with retries: a busy servicing stack refuses it (0x800F0978)'
-}
-if ([int]$reservedStorageEntry['retries'] -lt 2 -or [int]$reservedStorageEntry['retryDelaySeconds'] -lt 1) {
-    throw 'reserved storage command needs retries and retryDelaySeconds: the refusal is transient'
+if ($reservedScript.IndexOf('Test-ReservedStorageDisabled') -gt $reservedScript.IndexOf('/State:Disabled')) {
+    throw 'Disable-ReservedStorage.ps1 should check for an already disabled reserve before calling DISM'
 }
 
 # Exercise the helpers that carry the retry options into the first-boot command loop. They are
@@ -102,13 +114,13 @@ if ((Get-CommandText 'powercfg /hibernate off') -ne 'powercfg /hibernate off') {
     throw 'a plain command entry must still run as its own text'
 }
 $retryEntry = [pscustomobject]@{
-    run               = 'DISM.exe /Online /Set-ReservedStorageState /State:Disabled'
-    retries           = 8
-    retryDelaySeconds = 45
+    run               = 'example.exe /retry-me'
+    retries           = 3
+    retryDelaySeconds = 15
 }
 if ((Get-CommandText $retryEntry) -ne $retryEntry.run) { throw 'object command text is not read from run' }
-if ((Get-CommandOption -Entry $retryEntry -Name 'retries' -Default 1) -ne 8) { throw 'retries is not read from the command entry' }
-if ((Get-CommandOption -Entry $retryEntry -Name 'retryDelaySeconds' -Default 0) -ne 45) { throw 'retryDelaySeconds is not read from the command entry' }
+if ((Get-CommandOption -Entry $retryEntry -Name 'retries' -Default 1) -ne 3) { throw 'retries is not read from the command entry' }
+if ((Get-CommandOption -Entry $retryEntry -Name 'retryDelaySeconds' -Default 0) -ne 15) { throw 'retryDelaySeconds is not read from the command entry' }
 if ((Get-CommandOption -Entry 'powercfg /hibernate off' -Name 'retries' -Default 1) -ne 1) {
     throw 'a plain command must default to a single attempt'
 }

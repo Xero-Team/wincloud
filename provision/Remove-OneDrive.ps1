@@ -129,7 +129,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 if (-not $config.onedrive -or $config.onedrive.remove -ne $true) {
     Write-OneDriveLog 'OneDrive removal not configured, nothing to do'
     exit 0

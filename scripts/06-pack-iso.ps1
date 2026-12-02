@@ -147,8 +147,9 @@ After the first sign-in
   access; run it once, after the machine is on the network.
 
 Notes
-  Windows Update is disabled in this image. Security updates come from rebuilding the image,
-  not from the update service.
+  Windows Update stays reachable during the first-boot pass: the language packs and the package
+  re-registrations are delivered through it. FirstBoot.ps1 disables it permanently as its last
+  step, so security updates come from rebuilding the image, not from the update service.
 '@
     Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
     Write-Detail "install notes written: $notesPath"

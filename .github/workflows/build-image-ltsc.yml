@@ -311,5 +311,15 @@ jobs:
           $assets += (Join-Path $env:BUILD_ROOT 'out\manifest.json')
           $assets += (Join-Path $env:BUILD_ROOT 'report\report.md')
 
+          # Per-volume checksums. manifest.json carries the reassembled ISO hash; a person
+          # downloading the .7z parts verifies each part with this file first.
+          $sumsPath = Join-Path $partsDir 'SHA256SUMS'
+          $sumLines = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            "{0}  {1}" -f $hash, (Split-Path -Leaf $asset)
+          }
+          $sumLines | Set-Content -LiteralPath $sumsPath -Encoding utf8
+          $assets += $sumsPath
+
           gh release create $tag @assets --title "Windows 11 Enterprise LTSC 2024 ($((Get-Date).ToString('yyyy-MM-dd')))" --notes-file (Join-Path $env:BUILD_ROOT 'report\report.md')
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

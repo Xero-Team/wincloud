@@ -56,7 +56,7 @@ function Get-PackageLabel {
     return [string]$Package.PackageName
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
 $rules = @($config.firstBootApps | Where-Object { $_ })
 if ($rules.Count -eq 0) {
     Write-AppsLog 'no firstBoot appx rules in provision.json, nothing to do'

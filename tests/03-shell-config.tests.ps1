@@ -138,6 +138,27 @@ $cliTools = @(
 foreach ($required in $cliTools) {
     if ($winget -notcontains $required) { throw "missing CLI tool: $required" }
 }
+
+# ---- toolset -------------------------------------------------------------------------
+# The everyday command-line set, selected from Omarchy's baseline the way that list selects it:
+# the tools a person reaches for before opening a GUI. Only entries with a winget manifest that do
+# not shadow a Windows built-in belong here.
+$toolset = @(
+    'sharkdp.bat', 'eza-community.eza', 'aristocratos.btop4win', 'jqlang.jq', 'MikeFarah.yq',
+    'dbrgn.tealdeer', 'charmbracelet.glow', 'dandavison.delta', 'Fastfetch-cli.Fastfetch',
+    'yt-dlp.yt-dlp')
+foreach ($required in $toolset) {
+    if ($winget -notcontains $required) { throw "missing toolset package: $required" }
+}
+# Two entries from Omarchy's list are deliberately absent, and each has a reason that would be lost
+# if someone "completed" the set: starship duplicates oh-my-posh, and nvim is a personal editor
+# choice that VSCode already covers. tmux has no upstream Windows build.
+foreach ($excluded in @('starship.starship', 'Neovim.Neovim')) {
+    if ($winget -contains $excluded) {
+        throw "$excluded was added to the toolset, but it duplicates what the shell section already does"
+    }
+}
+Write-Host "toolset: $($toolset -join ', ')"
 foreach ($required in @('Git.Git', '7zip.7zip')) {
     if ($winget -notcontains $required) { throw "CLI tools need $required, which is not installed" }
 }
