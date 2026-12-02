@@ -339,6 +339,41 @@ if ($verify -notmatch [regex]::Escape('$featureNoMatch')) {
 if ($verify -notmatch [regex]::Escape('@($appxNoMatch) + @($featureNoMatch)')) {
     throw 'the matched-nothing section must combine appx, feature and capability rules'
 }
+
+# ---- a one-element array does not survive an if-branch -------------------------------
+# Run 46924866002 died inside verification with "The property 'Count' cannot be found on this
+# object": both scripts computed `$x = if (...) { @('a') } else { @() }`, and a branch that emits a
+# one-element array has it unwrapped by the pipeline, so service.json carried a bare string and a
+# scalar has no .Count under strict mode. Assert the wrap, then run the shipped guard against every
+# shape service.json can carry instead of trusting the pattern to stay correct.
+$serviceText = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
+foreach ($pair in @(
+        @{ file = '04-service-image.ps1'; text = $serviceText },
+        @{ file = '07-verify.ps1'; text = $verify }
+    )) {
+    if ($pair.text -notmatch 'supportedBuilds = @\(if \(') {
+        throw "$($pair.file) does not wrap supportedBuilds in @( if (...)): a one-element array unwraps to a scalar"
+    }
+}
+
+$guard = ($verify -split "`r?`n") | Where-Object { $_ -match '^\s*\$supportedBuilds = @\(if \(' } | Select-Object -First 1
+if (-not $guard) { throw 'could not locate the supportedBuilds guard in 07-verify.ps1' }
+$runner = [scriptblock]::Create("param(`$service)`n$($guard.Trim())`n`$supportedBuilds.Count")
+foreach ($case in @(
+        @{ name = 'array'; value = @('10.0.26300'); expected = 1 },
+        @{ name = 'scalar'; value = '10.0.26300'; expected = 1 },
+        @{ name = 'missing'; value = $null; expected = 0 }
+    )) {
+    $fake = [pscustomobject]@{ preset = 'pro' }
+    if ($case.name -ne 'missing') {
+        $fake | Add-Member -NotePropertyName supportedBuilds -NotePropertyValue $case.value
+    }
+    $count = & $runner $fake
+    if ($count -ne $case.expected) {
+        throw "supportedBuilds guard returned $count for the $($case.name) shape, expected $($case.expected)"
+    }
+}
+Write-Host 'verify: the supportedBuilds guard survives the array, scalar and missing shapes'
 $serviceMeta = @('hive', 'key', 'type', 'value')
 foreach ($field in $serviceMeta) {
     if ($service -notmatch "\`$metadata\['$field'\]") { throw "04 does not record '$field' on registry results for the 07 re-check" }

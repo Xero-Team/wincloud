@@ -245,7 +245,10 @@ try {
 
     # Release gate: the preset declares which media this rule set was reviewed against. Fido's
     # `-Rel Latest` will otherwise deliver a new build and every rule can silently stop matching.
-    $supportedBuilds = if (@($service.PSObject.Properties.Name) -contains 'supportedBuilds') { @($service.supportedBuilds) } else { @() }
+    # The outer @() is not cosmetic: service.json written by an earlier 04 carried a bare string
+    # here, and a scalar has no .Count under strict mode, which killed run 46924866002 inside the
+    # check itself. Accept either shape.
+    $supportedBuilds = @(if (@($service.PSObject.Properties.Name) -contains 'supportedBuilds' -and $null -ne $service.supportedBuilds) { $service.supportedBuilds } else { @() })
     if ($supportedBuilds.Count -gt 0) {
         $actualVersion = [string]$imageInfo.Version
         $buildKey = (($actualVersion -split '\.') | Select-Object -First 3) -join '.'
@@ -260,7 +263,7 @@ try {
     # turns any recorded failure into a build failure.
     # The property is probed first: service.json from a preset without a languages section has no
     # such field, and strict mode makes reading it a terminating error.
-    $languageRecords = if (@($service.PSObject.Properties.Name) -contains 'languages') { @($service.languages) } else { @() }
+    $languageRecords = @(if (@($service.PSObject.Properties.Name) -contains 'languages' -and $null -ne $service.languages) { $service.languages } else { @() })
     $languageInstalled = @($languageRecords | Where-Object { $_.status -eq 'installed' })
     $languageFailed = @($languageRecords | Where-Object { $_.status -eq 'failed' })
     foreach ($entry in $languageInstalled) {

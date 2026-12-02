@@ -997,7 +997,10 @@ Write-JsonFile -Path (Join-Path $reportDir 'service.json') -InputObject ([pscust
     image        = if ($imageConfig) { $imageConfig } else { $null }
     # The release gate: 07-verify refuses a WIM whose Version is not on this list. Empty means the
     # preset never declared a gate, which is recorded rather than guessed.
-    supportedBuilds = if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'supportedBuilds')) { @($imageConfig['supportedBuilds']) } else { @() }
+    # The outer @() is load-bearing: a branch that emits a one-element array has it unwrapped by
+    # the pipeline, so `$x = if (...) { @('a') } else { @() }` yields the string 'a'. service.json
+    # carried a bare string because of that, and 07-verify's .Count then threw under strict mode.
+    supportedBuilds = @(if ($imageConfig -and (Test-Key -Object $imageConfig -Key 'supportedBuilds')) { $imageConfig['supportedBuilds'] } else { @() })
     optimizeBoot = $bootOptimize
     wim          = [pscustomobject]@{ sizeBytes = (Get-Item -LiteralPath $wimPath).Length; sha256 = Get-Sha256 -Path $wimPath }
     servicedAt   = (Get-Date).ToUniversalTime().ToString('o')
