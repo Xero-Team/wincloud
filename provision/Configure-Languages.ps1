@@ -78,6 +78,18 @@ $installOnline = $true
 if ($config.languages.PSObject.Properties.Name -contains 'installOnline' -and $null -ne $config.languages.installOnline) {
     $installOnline = [bool]$config.languages.installOnline
 }
+
+# On a retry pass - the same machine, after Disable-WindowsUpdate has already run - there is nowhere
+# to download from: wuauserv is Start=4 and the AU policies refuse the client. Add-WindowsCapability
+# does not fail there, it hangs; one capability sat for over seven minutes on 2026.12.03 and blocked
+# every later section of the retry. Detect the state and record the missing packs instead.
+if ($installOnline) {
+    $wuStart = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\wuauserv' -Name Start -ErrorAction SilentlyContinue).Start
+    if ($null -ne $wuStart -and [int]$wuStart -eq 4) {
+        Write-LanguageLog 'wuauserv is Start=4 (Windows Update already disabled); not attempting downloads'
+        $installOnline = $false
+    }
+}
 $patterns = @('Language.Basic*', 'Language.Handwriting*')
 if ($config.languages.PSObject.Properties.Name -contains 'capabilities' -and @($config.languages.capabilities).Count -gt 0) {
     $patterns = @($config.languages.capabilities | Where-Object { $_ })

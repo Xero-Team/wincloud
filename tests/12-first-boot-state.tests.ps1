@@ -29,6 +29,28 @@ foreach ($section in @('rollback', 'desktop', 'languages', 'winget', 'offline', 
 }
 Write-Host 'first boot: every section is resumable through provision-state.json'
 
+# ---- winget readiness gate -----------------------------------------------------------
+# Build 2026.12.03.31 lost its whole winget section to 80072EE7: the first logon landed before the
+# NAT answered, every install failed with "Failed when opening source(s)", and the DNS error appeared
+# nowhere in the summary. Waiting for a real name lookup is what turns that into a delay.
+foreach ($needle in @('Wait-ForDnsReady', '[System.Net.Dns]::GetHostAddresses', 'Test-WingetSourceUsable')) {
+    if (-not $firstBoot.Contains($needle)) {
+        throw "FirstBoot.ps1 does not gate the winget section on DNS readiness: missing $needle"
+    }
+}
+# The gate has to run before any winget call, not after the installs have already failed.
+$dnsIndex = $firstBoot.IndexOf('Wait-ForDnsReady -WaitSeconds')
+$sourceIndex = $firstBoot.IndexOf("'source', 'update'")
+if ($dnsIndex -lt 0 -or $sourceIndex -lt 0 -or $dnsIndex -gt $sourceIndex) {
+    throw 'the DNS readiness gate does not run before the first winget command'
+}
+# `source update` exits 0 while printing "Failed to update source", so the exit code cannot be the
+# recovery trigger; the source is opened with a search instead.
+if ($firstBoot -notmatch "source', 'reset', '--force'") {
+    throw 'FirstBoot.ps1 never runs the documented source reset recovery'
+}
+Write-Host 'first boot: winget waits for DNS and proves the source opens before installing'
+
 # ---- rollback snapshot ---------------------------------------------------------------
 $rollbackPath = Join-Path $repo 'provision/Save-RollbackState.ps1'
 if (-not (Test-Path -LiteralPath $rollbackPath)) { throw 'provision/Save-RollbackState.ps1 is missing' }

@@ -337,6 +337,15 @@ foreach ($pattern in @('\$installAttempts\s*=\s*3', '\$installRetryDelaySeconds\
 }
 Write-Host 'languages: capability installs retry a transient Windows Update refusal'
 
+# 首启续跑时 Windows Update 已经被永久关掉（wuauserv Start=4），Add-WindowsCapability 不会失败而是挂住：
+# 2026.12.03 的重跑里一个能力卡了 7 分钟以上，把后面所有段落都堵死。脚本必须先看服务状态再决定下载。
+foreach ($needle in @('$wuStart', 'Services\wuauserv', '-eq 4')) {
+    if (-not $languageScript.Contains($needle)) {
+        throw "Configure-Languages.ps1 does not skip downloads when Windows Update is already disabled: missing $needle"
+    }
+}
+Write-Host 'languages: a disabled Windows Update is detected instead of hung on'
+
 $service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
 
 # ---- 04's Get-Section cannot be piped -------------------------------------------------

@@ -94,6 +94,23 @@ if ($disableScript -notmatch 'exit 1' -or $disableScript -notmatch 'exit 0') {
 }
 Write-Host 'windows update: services, policies and tasks are closed and read back'
 
+# ---- protected tasks -----------------------------------------------------------------
+# Ten of the WindowsUpdate/UpdateOrchestrator tasks deny write access to Administrators, so the
+# elevated pass reports "Access is denied" and leaves them enabled - and an enabled task starts a
+# stopped service again. Build 2026.12.03.31 hit exactly that: 11 disabled, 10 refused. Running the
+# same script once as SYSTEM closed all 14 in those two folders, so the script escalates for itself.
+foreach ($needle in @('$isSystem', "UserId 'SYSTEM'", 'ServiceAccount', 'NoEscalation', 'Register-ScheduledTask')) {
+    if (-not $disableScript.Contains($needle)) {
+        throw "Disable-WindowsUpdate.ps1 does not retry protected tasks as SYSTEM: missing $needle"
+    }
+}
+# The escalation may only fire after the elevated pass already failed, or every run pays for a task.
+$failureCheck = $disableScript.IndexOf('$taskFailures.Count -gt 0 -and -not $isSystem')
+if ($failureCheck -lt 0) {
+    throw 'Disable-WindowsUpdate.ps1 escalates to SYSTEM even when no task was refused'
+}
+Write-Host 'windows update: protected tasks are retried once as SYSTEM'
+
 # ---- the build carries the decision into the image ---------------------------------
 $service = Get-Content -LiteralPath (Join-Path $repo 'scripts/04-service-image.ps1') -Raw
 foreach ($needle in @('windowsUpdate', 'disableAtEnd')) {

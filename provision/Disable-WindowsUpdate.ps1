@@ -25,13 +25,25 @@
     C:\Windows\Logs\Provision.log. Exit code 1 means at least one entry point is still reachable.
 #>
 [CmdletBinding()]
-param()
+param(
+    # Set by the SYSTEM pass this script starts for itself; prevents it from starting another one.
+    [switch]$NoEscalation
+)
 
 $ErrorActionPreference = 'Continue'
+
+$isSystem = ([Security.Principal.WindowsIdentity]::GetCurrent()).Name -eq 'NT AUTHORITY\SYSTEM'
 
 function Write-UpdateLog {
     param([string]$Message)
     Write-Output $Message
+    # A scheduled task has no console, so when this script re-runs itself as SYSTEM for the protected
+    # tasks its stdout is discarded. Append to the same file FirstBoot writes, with the same shape
+    # the captured output has, or the retry would be invisible in the log.
+    if ($isSystem) {
+        $line = '  {0} {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Message
+        Add-Content -LiteralPath 'C:\Windows\Logs\Provision.log' -Value $line -Encoding utf8 -ErrorAction SilentlyContinue
+    }
 }
 
 # ---- services -----------------------------------------------------------------------
@@ -143,6 +155,46 @@ foreach ($pattern in $taskPatterns) {
     }
 }
 Write-UpdateLog "windows update: $disabledTasks task(s) disabled, $($taskFailures.Count) could not be"
+
+# ---- protected tasks ----------------------------------------------------------------
+# The WindowsUpdate and UpdateOrchestrator tasks are owned by SYSTEM and their security descriptors
+# do not grant Administrators write access, so Disable-ScheduledTask answers "Access is denied" for
+# ten of them even from an elevated shell. Running this same script once as SYSTEM closes them:
+# on 2026.12.03.31 the elevated pass left 10 open and the SYSTEM pass disabled all 14 in those two
+# folders. Re-running the whole script is safe - services and policies are already in the target
+# state and every write is a readback.
+if ($taskFailures.Count -gt 0 -and -not $isSystem -and -not $NoEscalation) {
+    Write-UpdateLog "windows update: retrying $($taskFailures.Count) protected task(s) as SYSTEM"
+    $runner = 'WincloudWindowsUpdateTasks'
+    try {
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+            -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -NoEscalation"
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskName $runner -Action $action -Principal $principal -Force | Out-Null
+        Start-ScheduledTask -TaskName $runner
+        $deadline = (Get-Date).AddSeconds(300)
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 5
+            $state = (Get-ScheduledTask -TaskName $runner -ErrorAction SilentlyContinue).State
+            if ($state -ne 'Running') { break }
+        }
+        foreach ($fullName in @($taskFailures)) {
+            $split = $fullName.LastIndexOf('\')
+            $taskPath = $fullName.Substring(0, $split + 1)
+            $taskName = $fullName.Substring($split + 1)
+            $now = (Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction SilentlyContinue).State
+            if ($now -eq 'Disabled') {
+                Write-UpdateLog "windows update: task disabled as SYSTEM: $fullName"
+                [void]$taskFailures.Remove($fullName)
+                $disabledTasks++
+            }
+        }
+    } catch {
+        Write-UpdateLog "windows update: the SYSTEM pass could not run: $($_.Exception.Message)"
+    } finally {
+        Unregister-ScheduledTask -TaskName $runner -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
 
 # ---- result -------------------------------------------------------------------------
 $failureCount = $serviceFailures.Count + $policyFailures.Count + $taskFailures.Count

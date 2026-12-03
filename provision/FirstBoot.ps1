@@ -93,6 +93,54 @@ function Invoke-Winget {
 }
 
 <#
+    The guest can finish OOBE with a DHCP lease but no working resolver: the NAT in front of it
+    answers late, and the first logon can land inside that window. Every winget call then fails with
+    80072EE7 ("The server name or address could not be resolved") - which surfaces not as a DNS
+    error but as "Failed when opening source(s)" on all eleven installs, three attempts each.
+
+    Build 2026.12.03.31 lost its whole winget section that way, and with it the SSH server, so the
+    image could not be reached at all. A plain name lookup costs nothing and needs no session, so it
+    is the gate rather than the exit code of a command that returns 0 either way.
+#>
+function Wait-ForDnsReady {
+    param([int]$WaitSeconds = 300)
+
+    $name = 'cdn.winget.microsoft.com'
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        try {
+            $null = [System.Net.Dns]::GetHostAddresses($name)
+            Write-ProvisionLog "dns: $name resolved on attempt $attempt"
+            return $true
+        } catch {
+            if ((Get-Date) -ge $deadline) {
+                Write-ProvisionLog "dns: $name still does not resolve after $WaitSeconds seconds"
+                return $false
+            }
+            Write-ProvisionLog "dns: $name does not resolve yet (attempt $attempt): $($_.Exception.Message)"
+            Start-Sleep -Seconds 15
+        }
+    }
+}
+
+<#
+    A source can be listed and still fail to open; `source update` prints "Failed to update source"
+    and exits 0, and `source list` only proves a row exists. A search is the cheapest command that
+    actually opens the index, so it doubles as the readiness probe.
+#>
+function Test-WingetSourceUsable {
+    param([Parameter(Mandatory)][string]$Winget)
+
+    $code = Invoke-Winget -Winget $Winget -Arguments @(
+        'search', '--id', 'Microsoft.PowerShell', '--exact', '--source', 'winget',
+        '--accept-source-agreements', '--disable-interactivity'
+    ) -IgnoreFailure
+    return ($code -eq 0)
+}
+
+<#
     App Installer registers its package the first time a user logs on, so winget can be missing for
     a few minutes after OOBE. Polling is cheaper than a failed build assumption.
 #>
@@ -116,6 +164,13 @@ function Initialize-Winget {
     Write-ProvisionLog "winget: $winget"
     Write-ProvisionLog "winget version: $((& $winget --version 2>&1) -join ' ')"
 
+    # Nothing below can work without a resolver, and the failure it produces names the source
+    # rather than the network, so it is checked once here instead of eleven times later.
+    if (-not (Wait-ForDnsReady -WaitSeconds $WaitSeconds)) {
+        Write-ProvisionLog 'winget: no DNS, refusing to start the winget section'
+        return $null
+    }
+
     # Source metadata is refreshed on a schedule; a fresh image has never done it.
     Invoke-Winget -Winget $winget -Arguments @('source', 'update', '--disable-interactivity') -IgnoreFailure | Out-Null
 
@@ -125,6 +180,20 @@ function Initialize-Winget {
         Write-ProvisionLog 'winget sources look broken, resetting'
         Invoke-Winget -Winget $winget -Arguments @('source', 'reset', '--force', '--disable-interactivity') -IgnoreFailure | Out-Null
         Invoke-Winget -Winget $winget -Arguments @('source', 'update', '--disable-interactivity') -IgnoreFailure | Out-Null
+    }
+
+    # The update above reports failure on stdout and still exits 0, so the source is opened for
+    # real before the install loop starts. One reset covers a genuinely corrupt index; if it is
+    # still unusable afterwards the section stops here rather than failing eleven packages three
+    # times each and burying the reason.
+    if (-not (Test-WingetSourceUsable -Winget $winget)) {
+        Write-ProvisionLog 'winget: the winget source cannot be opened, resetting'
+        Invoke-Winget -Winget $winget -Arguments @('source', 'reset', '--force', '--disable-interactivity') -IgnoreFailure | Out-Null
+        Invoke-Winget -Winget $winget -Arguments @('source', 'update', '--disable-interactivity') -IgnoreFailure | Out-Null
+        if (-not (Test-WingetSourceUsable -Winget $winget)) {
+            Write-ProvisionLog 'winget: the winget source is still unusable after a reset; skipping the winget section'
+            return $null
+        }
     }
 
     # The winget shipped in the image is whatever Microsoft bundled at RTM; package manifests move on.
