@@ -104,6 +104,15 @@ foreach ($rule in @($config.registry)) {
 }
 
 # ---- winget packages -----------------------------------------------------------------
+# winget reads the uninstall keys and skips the entries that mark themselves SystemComponent, so a
+# package Windows installs as a component is invisible to `winget list` while it is present and
+# working. WebView2 is one: 2026.12.03.32 carried 158.0.4370.45 on disk and in the uninstall key,
+# and `winget list --id Microsoft.EdgeWebView2Runtime` answered "No installed package found".
+# Those are confirmed by the display name their own installer registers instead of being dropped.
+$arpNames = @{
+    'Microsoft.EdgeWebView2Runtime' = 'Microsoft Edge WebView2 Runtime'
+}
+
 $wingetPackages = @($config.winget | Where-Object { $_ })
 if ($wingetPackages.Count -gt 0) {
     $winget = (Get-Command winget.exe -ErrorAction SilentlyContinue).Source
@@ -115,18 +124,59 @@ if ($wingetPackages.Count -gt 0) {
             $output = & $winget list --id $id --exact --accept-source-agreements --disable-interactivity 2>&1
             $text = ($output -join "`n")
             $installed = ($LASTEXITCODE -eq 0) -and ($text -notmatch 'No installed package found')
-            Add-HealthCheck "winget package $id installed" -Passed $installed -Detail $(if (-not $installed) { 'not found in winget list' } else { '' })
+            $detail = if ($installed) { '' } else { 'not found in winget list' }
+
+            if (-not $installed -and $arpNames.ContainsKey($id)) {
+                $entry = @(
+                    Get-ItemProperty -ErrorAction SilentlyContinue -Path @(
+                        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+                    ) | Where-Object { $_.DisplayName -eq $arpNames[$id] }
+                ) | Select-Object -First 1
+                if ($entry) {
+                    $installed = $true
+                    $detail = "uninstall entry: $($entry.DisplayVersion)"
+                }
+            }
+
+            Add-HealthCheck "winget package $id installed" -Passed $installed -Detail $detail
         }
     }
 }
 
 # ---- languages -----------------------------------------------------------------------
+# Windows stores the canonical form of a tag rather than the one it was given: zh-CN comes back as
+# zh-Hans-CN and ja-JP as ja. Comparing the configured locale against the stored tag as a string
+# reported six healthy languages as missing on 2026.12.03.32. The language subtag has to agree, and
+# so does a region when both sides name one, which still keeps zh-TW from satisfying zh-CN.
+function Test-LocaleOnList {
+    param([Parameter(Mandatory)][string]$Locale, [Parameter(Mandatory)][string[]]$Tags)
+
+    $want = $Locale -split '-'
+    $wantRegion = @($want | Select-Object -Skip 1 | Where-Object { $_ -match '^[A-Z]{2}$' })
+    foreach ($tag in $Tags) {
+        $have = $tag -split '-'
+        if ($have[0] -ne $want[0]) { continue }
+        $haveRegion = @($have | Select-Object -Skip 1 | Where-Object { $_ -match '^[A-Z]{2}$' })
+        if ($wantRegion.Count -gt 0 -and $haveRegion.Count -gt 0 -and $wantRegion[0] -ne $haveRegion[0]) { continue }
+        return $true
+    }
+    return $false
+}
+
 if ($config.languages -and $config.languages.install) {
-    $tags = @(Get-WinUserLanguageList | ForEach-Object { [string]$_.LanguageTag })
+    # Get-WinUserLanguageList returns the list object itself, not one object per language. Inside the
+    # ForEach-Object, `$_.LanguageTag` then member-enumerates into an array, and casting that array
+    # to [string] joins it with spaces - so $tags held the single element
+    # "en-US zh-Hans-CN ja ko fr-FR de-DE ru" and no comparison could ever match. Unrolling twice is
+    # what makes it one element per language.
+    $tags = @(Get-WinUserLanguageList | ForEach-Object { @($_.LanguageTag) } | ForEach-Object { [string]$_ })
     foreach ($entry in @($config.languages.install)) {
         if (-not $entry -or -not $entry.locale) { continue }
         $locale = [string]$entry.locale
-        Add-HealthCheck "language $locale on the user list" -Passed ($tags -contains $locale) -Detail ($tags -join ', ')
+        Add-HealthCheck "language $locale on the user list" -Passed (Test-LocaleOnList -Locale $locale -Tags $tags) `
+            -Detail ($tags -join ', ')
     }
 }
 

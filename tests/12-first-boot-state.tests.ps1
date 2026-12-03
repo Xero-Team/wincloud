@@ -82,6 +82,26 @@ if ($health -notmatch 'exit 1' -or $health -notmatch 'exit 0') {
 }
 Write-Host 'health check: services, tasks, registry, winget and languages are read back'
 
+# ---- health check does not report a healthy machine as drifted ------------------------
+# Both of these fired on 2026.12.03.32, a machine whose provisioning was complete: Windows stores
+# zh-CN as zh-Hans-CN and ja-JP as ja, so an exact tag comparison called six languages missing; and
+# winget skips SystemComponent uninstall entries, so an installed WebView2 runtime read as absent.
+if ($health -match '\$tags -contains \$locale') {
+    throw 'Test-Provision.ps1 compares language tags as strings, which Windows canonicalises'
+}
+if (-not $health.Contains('Test-LocaleOnList')) {
+    throw 'Test-Provision.ps1 has no canonicalisation-aware language check'
+}
+if (-not $health.Contains('$arpNames') -or -not $health.Contains('Microsoft.EdgeWebView2Runtime')) {
+    throw 'Test-Provision.ps1 has no uninstall-entry fallback for packages winget cannot list'
+}
+# Get-WinUserLanguageList returns the list object, so `[string]$_.LanguageTag` joins every tag into
+# one space-separated element and every language reads as missing. The inner @() is what unrolls it.
+if ($health -notmatch '@\(\$_\s*\.LanguageTag\)') {
+    throw 'Test-Provision.ps1 does not unroll Get-WinUserLanguageList into one tag per language'
+}
+Write-Host 'health check: canonicalised language tags and component packages are not false failures'
+
 # ---- the build ships both -------------------------------------------------------------
 $verify = Get-Content -LiteralPath (Join-Path $repo 'scripts/07-verify.ps1') -Raw
 foreach ($script in @('Save-RollbackState.ps1', 'Test-Provision.ps1')) {
