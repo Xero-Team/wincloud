@@ -295,7 +295,12 @@ try {
 if ($config.windowsUpdate -and $config.windowsUpdate.disableAtEnd) {
     try {
         $auKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
-        New-Item -Path $auKey -Force | Out-Null
+        # New-Item -Force on an existing registry key wipes its values in Windows PowerShell 5.1:
+        # measured on 2026.12.04.34, a resumed run recreated this key and deleted the NoAutoUpdate
+        # and AUOptions the final Windows Update step had written, so the image lost two policies.
+        if (-not (Test-Path -LiteralPath $auKey)) {
+            New-Item -Path $auKey -Force | Out-Null
+        }
         Set-ItemProperty -LiteralPath $auKey -Name 'NoAutoRebootWithLoggedOnUsers' -Value 1 -Type DWord
         Write-ProvisionLog 'windows update: automatic restart with a logged-on user suppressed for this run'
     } catch {

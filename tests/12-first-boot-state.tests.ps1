@@ -82,6 +82,17 @@ $firstSectionIndex = $firstBoot.IndexOf("Invoke-ProvisionSection -Name 'rollback
 if ($policyIndex -lt 0 -or $firstSectionIndex -lt 0 -or $policyIndex -gt $firstSectionIndex) {
     throw 'the automatic restart is only suppressed after provisioning has already started changing things'
 }
+# New-Item -Force on an existing registry key wipes its values in Windows PowerShell 5.1, so an
+# unguarded recreate of the AU key deletes the NoAutoUpdate and AUOptions that the final Windows
+# Update step writes - measured on 2026.12.04.34, where a resumed run lost both.
+if ($firstBoot -notmatch 'if \(-not \(Test-Path -LiteralPath \$auKey\)\)') {
+    throw 'the AU key is recreated without checking whether it exists, which deletes the policies written later'
+}
+$guardIndex = $firstBoot.IndexOf('Test-Path -LiteralPath $auKey')
+$recreateIndex = $firstBoot.IndexOf('New-Item -Path $auKey -Force')
+if ($guardIndex -lt 0 -or $recreateIndex -lt 0 -or $guardIndex -gt $recreateIndex) {
+    throw 'the AU key guard does not come before the key is created'
+}
 $answer = Get-Content -LiteralPath (Join-Path $repo 'assets/autounattend.xml') -Raw
 if ($answer -notmatch '<LogonCount>(\d+)</LogonCount>') {
     throw 'the answer file has no LogonCount'

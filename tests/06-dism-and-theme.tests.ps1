@@ -93,6 +93,32 @@ if ($reservedScript -notmatch 'Reserved storage is disabled') {
 if ($reservedScript.IndexOf('Test-ReservedStorageDisabled') -gt $reservedScript.IndexOf('/State:Disabled')) {
     throw 'Disable-ReservedStorage.ps1 should check for an already disabled reserve before calling DISM'
 }
+# The refusal lasts as long as Windows Update keeps servicing, which on 2026.12.04.34 was still the
+# case 53 minutes in. Waiting is the right answer, but a fixed budget would fail that run, so the
+# script has to tell "busy" from "never going to clear" instead of counting raw minutes.
+foreach ($needle in @('Test-ServicingActive', 'MoUsoCoreWorker', 'CBS.log', 'idle minutes')) {
+    if (-not $reservedScript.Contains($needle)) {
+        throw "Disable-ReservedStorage.ps1 cannot tell a busy stack from a stuck one: missing $needle"
+    }
+}
+$activeIndex = $reservedScript.IndexOf('Test-ServicingActive')
+$deadlineIndex = $reservedScript.IndexOf('if ((Get-Date) -ge $deadline)')
+if ($activeIndex -lt 0 -or $deadlineIndex -lt 0 -or $activeIndex -gt $deadlineIndex) {
+    throw 'the deadline is checked without first extending it while servicing is active'
+}
+if ($reservedScript -notmatch '\$deadline = \(Get-Date\)\.AddMinutes\(\$TimeoutMinutes\)') {
+    throw 'the deadline is never re-armed, so a long install still fails the step'
+}
+# A scenario an interrupted update left behind claims the reserve for good: 2026.12.04.34 kept
+# ActiveScenario 4 through 247 refusals and a restart, and clearing it made the next call succeed.
+foreach ($needle in @('Reset-StaleReserveScenario', 'ReserveManager', 'ActiveScenario', 'scenarioCleared')) {
+    if (-not $reservedScript.Contains($needle)) {
+        throw "Disable-ReservedStorage.ps1 cannot release a stale servicing scenario: missing $needle"
+    }
+}
+if ($reservedScript -notmatch '\$scenarioCleared -and \$attempt -ge \d+') {
+    throw 'the stale scenario is cleared repeatedly or immediately, instead of once after the refusal has settled'
+}
 
 # Exercise the helpers that carry the retry options into the first-boot command loop. They are
 # extracted from FirstBoot.ps1 instead of re-implemented here, so the test binds to the shipped code.

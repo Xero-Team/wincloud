@@ -121,9 +121,15 @@ if ($wingetPackages.Count -gt 0) {
     } else {
         foreach ($package in $wingetPackages) {
             $id = if ($package -is [string]) { [string]$package } else { [string]$package.id }
-            $output = & $winget list --id $id --exact --accept-source-agreements --disable-interactivity 2>&1
-            $text = ($output -join "`n")
-            $installed = ($LASTEXITCODE -eq 0) -and ($text -notmatch 'No installed package found')
+            # One retry: winget occasionally answers "No installed package found" for a package that
+            # is installed, and on 2026.12.04.34 the same run reported a different package missing
+            # each time while every one of them answered three times in a row afterwards.
+            $installed = $false
+            for ($try = 1; $try -le 2 -and -not $installed; $try++) {
+                $output = & $winget list --id $id --exact --accept-source-agreements --disable-interactivity 2>&1
+                $text = ($output -join "`n")
+                $installed = ($LASTEXITCODE -eq 0) -and ($text -notmatch 'No installed package found')
+            }
             $detail = if ($installed) { '' } else { 'not found in winget list' }
 
             if (-not $installed -and $arpNames.ContainsKey($id)) {

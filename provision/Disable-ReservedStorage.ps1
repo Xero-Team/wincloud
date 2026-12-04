@@ -18,8 +18,10 @@
     costs two DISM queries.
 
     Every message goes to stdout in English: FirstBoot captures it into C:\Windows\Logs\Provision.log.
-    The timeout bounds the wait so a permanently refused call is recorded as a failure rather than
-    hanging the run forever.
+    The timeout still bounds the wait so a permanently refused call is recorded as a failure rather
+    than hanging the run forever, but it only counts minutes the servicing stack spends idle: while
+    Windows Update is demonstrably installing, the wait is extended instead of giving up on work
+    that is simply still in progress.
 #>
 [CmdletBinding()]
 param(
@@ -50,6 +52,34 @@ function Get-FreeGigabytes {
     return [math]::Round([double]($match.Groups[1].Value -replace ',', '') / 1GB, 1)
 }
 
+# The refusal lasts exactly as long as Windows Update keeps servicing, and first boot leaves the
+# client enabled until the very last step: on 2026.12.04.34 the call was still refused 53 minutes in
+# with MoUsoCoreWorker and TiWorker running and CBS.log being written. That is work in progress, not
+# a refusal that will never clear, so the deadline only counts minutes the stack spends idle. A
+# restart does not help here - the one 2026.12.04.34 took mid-install interrupted servicing and
+# TrustedInstaller restarted the machine again four minutes later.
+function Test-ServicingActive {
+    foreach ($name in @('TiWorker', 'MoUsoCoreWorker', 'dism')) {
+        if (Get-Process -Name $name -ErrorAction SilentlyContinue) { return $true }
+    }
+    $cbs = Get-Item 'C:\Windows\Logs\CBS\CBS.log' -ErrorAction SilentlyContinue
+    if ($null -eq $cbs) { return $false }
+    return ((Get-Date) - $cbs.LastWriteTime).TotalMinutes -lt 15
+}
+
+# A scenario an interrupted update left behind claims the reserve for good. On 2026.12.04.34
+# ActiveScenario stayed 4 through 247 refusals and through a restart, and clearing it made the very
+# next call succeed; nothing else was running by then. Only a non-zero value is touched - on
+# 2026-12-02 the same refusals happened with ActiveScenario already 0, so clearing it there was a
+# no-op and the wait was still the right answer.
+function Reset-StaleReserveScenario {
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager'
+    $current = (Get-ItemProperty -LiteralPath $key -Name 'ActiveScenario' -ErrorAction SilentlyContinue).ActiveScenario
+    if ($null -eq $current -or [int]$current -eq 0) { return 0 }
+    Set-ItemProperty -LiteralPath $key -Name 'ActiveScenario' -Value 0 -Type DWord
+    return [int]$current
+}
+
 $state = Test-ReservedStorageDisabled
 if ($null -eq $state) {
     Write-Output 'reserved storage: DISM could not report the state, leaving it alone'
@@ -67,6 +97,7 @@ $started = Get-Date
 $deadline = $started.AddMinutes($TimeoutMinutes)
 $attempt = 0
 $lastDetail = ''
+$scenarioCleared = $false
 while ($true) {
     $attempt++
     $run = Invoke-Dism -Arguments @('/Online', '/Set-ReservedStorageState', '/State:Disabled')
@@ -97,8 +128,26 @@ while ($true) {
         Write-Output "reserved storage: attempt $attempt refused (exit $($run.code)), still busy"
     }
 
+    # One attempt at the stale-scenario case, and only after the refusal has outlived any plausible
+    # in-flight install: DISM re-validates on the next attempt, so a wrongly cleared scenario costs
+    # one more refusal rather than a wrong result.
+    if (-not $scenarioCleared -and $attempt -ge 10) {
+        $scenarioCleared = $true
+        $stale = Reset-StaleReserveScenario
+        if ($stale -ne 0) {
+            Write-Output "reserved storage: servicing scenario $stale was still claiming the reserve; cleared it and retrying"
+        }
+    }
+
+    # Windows Update keeps the stack busy for as long as it is installing, so minutes it spends
+    # working do not count against the budget: the deadline is only there to end a refusal that
+    # nothing is going to clear.
+    if (Test-ServicingActive) {
+        $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    }
+
     if ((Get-Date) -ge $deadline) {
-        Write-Output "reserved storage: still enabled after $TimeoutMinutes minutes, giving up"
+        Write-Output "reserved storage: still enabled after $TimeoutMinutes idle minutes, giving up"
         exit 1
     }
     Start-Sleep -Seconds $PollSeconds
