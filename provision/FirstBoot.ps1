@@ -238,10 +238,70 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
+# ---- one instance at a time ----------------------------------------------------------
+# A resumed logon can start this script while the original run is still working, and two runs would
+# interleave their writes to provision-state.json. The mutex is what makes the resume task safe to
+# leave registered for the whole run.
+$mutex = New-Object System.Threading.Mutex($false, 'Global\wincloud-firstboot')
+$ownsMutex = $false
+try {
+    $ownsMutex = $mutex.WaitOne(0)
+} catch [System.Threading.AbandonedMutexException] {
+    $ownsMutex = $true
+}
+if (-not $ownsMutex) {
+    Write-ProvisionLog 'another instance is already running, nothing to do'
+    exit 0
+}
+
 # -Encoding utf8 is required, not cosmetic: 04 writes provision.json as UTF-8 and Windows PowerShell
 # 5.1 decodes Get-Content as ANSI by default, which turned the preset's Chinese reasons into
 # mojibake in Provision.log. Every script that reads the config does the same.
 $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
+
+# ---- survive a restart ---------------------------------------------------------------
+# First boot is triggered once: the answer file's FirstLogonCommands fire on the first logon and the
+# autologon it uses is spent by them. Windows Update is deliberately left reachable until the last
+# step, and it restarts the machine when it has updates ready - on 2026.12.03.33 it did that twice,
+# at 02:28 and 02:31, while the reserved storage step was still polling for an idle servicing stack.
+# The machine came back to the logon screen with no session, so the rest of the run never happened
+# and provision.done was never written.
+#
+# Two things make that recoverable. The answer file keeps autologon available for more than one
+# logon, and this task is what the resulting session runs. It is registered for the whole run and
+# removed at the end, so an ordinary logon later does not start provisioning again.
+$ResumeTaskName = 'wincloud-firstboot-resume'
+try {
+    $resumeAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+    $resumeTrigger = New-ScheduledTaskTrigger -AtLogOn
+    $resumeSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 6)
+    # RunLevel Highest is not a detail: without an explicit principal the task inherits a limited
+    # token, and the resumed run cannot write C:\Windows\Setup, disable a task or touch HKLM - the
+    # first attempt at this fix did exactly that and the resumed run was useless.
+    $resumePrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
+        -LogonType Interactive -RunLevel Highest
+    Register-ScheduledTask -TaskName $ResumeTaskName -Action $resumeAction -Trigger $resumeTrigger `
+        -Principal $resumePrincipal -Settings $resumeSettings -Force | Out-Null
+    Write-ProvisionLog "resume task registered: $ResumeTaskName runs this script at logon until it completes"
+} catch {
+    Write-ProvisionLog "could not register the resume task: $($_.Exception.Message)"
+}
+
+# Windows Update's own restart is the one that has to be stopped where it can be: with a user
+# logged on, this policy makes the client postpone it. It does not cover a restart that
+# TrustedInstaller initiates, which is why the resume task above exists as well.
+if ($config.windowsUpdate -and $config.windowsUpdate.disableAtEnd) {
+    try {
+        $auKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+        New-Item -Path $auKey -Force | Out-Null
+        Set-ItemProperty -LiteralPath $auKey -Name 'NoAutoRebootWithLoggedOnUsers' -Value 1 -Type DWord
+        Write-ProvisionLog 'windows update: automatic restart with a logged-on user suppressed for this run'
+    } catch {
+        Write-ProvisionLog "windows update: could not suppress the automatic restart: $($_.Exception.Message)"
+    }
+}
 
 # ---- resumable state ----------------------------------------------------------------
 # The completion marker only says "everything succeeded". When one step fails the marker stays
@@ -686,13 +746,26 @@ Invoke-ProvisionSection -Name 'windowsUpdate' -Body {
 }
 
 # ---- completion --------------------------------------------------------------------
+# The resume task and the extra autologon are only there to carry an interrupted run across a
+# restart. Once everything landed they are removed, so the next logon is an ordinary one.
+Unregister-ScheduledTask -TaskName $ResumeTaskName -Confirm:$false -ErrorAction SilentlyContinue
+try {
+    $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty -LiteralPath $winlogon -Name 'AutoAdminLogon' -Value '0' -ErrorAction SilentlyContinue
+    Remove-ItemProperty -LiteralPath $winlogon -Name 'DefaultPassword' -ErrorAction SilentlyContinue
+} catch {
+    Write-ProvisionLog "could not clear the autologon settings: $($_.Exception.Message)"
+}
+
 if ($failures.Count -eq 0) {
     Set-Content -LiteralPath $DoneMarker -Value ((Get-Date).ToString('o')) -Encoding utf8
     Write-ProvisionLog '=== provisioning complete ==='
+    if ($ownsMutex) { $mutex.ReleaseMutex() }
     exit 0
 }
 
 Write-ProvisionLog "=== provisioning finished with $($failures.Count) failure(s) ==="
 foreach ($failure in $failures) { Write-ProvisionLog "  failed: $failure" }
 Write-ProvisionLog 'marker not written; rerun this script to retry'
+if ($ownsMutex) { $mutex.ReleaseMutex() }
 exit 1

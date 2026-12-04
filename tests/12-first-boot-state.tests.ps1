@@ -51,6 +51,46 @@ if ($firstBoot -notmatch "source', 'reset', '--force'") {
 }
 Write-Host 'first boot: winget waits for DNS and proves the source opens before installing'
 
+# ---- survives a restart ---------------------------------------------------------------
+# FirstLogonCommands fire once and the answer file's autologon used to be spent by them. Windows
+# Update stays reachable until the last step and restarts the machine when it has updates ready;
+# 2026.12.03.33 was restarted twice mid-run and provisioning never finished. The run now registers a
+# logon task for itself, and the answer file keeps autologon available for more than one logon.
+foreach ($needle in @('wincloud-firstboot-resume', 'New-ScheduledTaskTrigger -AtLogOn', 'Unregister-ScheduledTask')) {
+    if (-not $firstBoot.Contains($needle)) {
+        throw "FirstBoot.ps1 does not carry an interrupted run across a restart: missing $needle"
+    }
+}
+# Two runs writing provision-state.json at once would lose a section; the task can fire while the
+# original run is still working.
+if (-not $firstBoot.Contains('Global\wincloud-firstboot')) {
+    throw 'FirstBoot.ps1 has no single-instance guard, so a resumed logon can run beside the original'
+}
+# A task registered without a principal runs with a limited token, and almost every section needs
+# administrator rights: the resumed run would log in and accomplish nothing.
+$principalIndex = $firstBoot.IndexOf('New-ScheduledTaskPrincipal')
+$registerIndex = $firstBoot.IndexOf('Register-ScheduledTask -TaskName $ResumeTaskName')
+if ($principalIndex -lt 0 -or $registerIndex -lt 0 -or $principalIndex -gt $registerIndex) {
+    throw 'the resume task is registered without an explicit principal, so it inherits a limited token'
+}
+if ($firstBoot.Substring($principalIndex, $registerIndex - $principalIndex) -notmatch '-RunLevel Highest') {
+    throw 'the resume task has no elevated principal, so the resumed run cannot change anything'
+}
+# The policy has to be written before the first section, not with the final disable.
+$policyIndex = $firstBoot.IndexOf('NoAutoRebootWithLoggedOnUsers')
+$firstSectionIndex = $firstBoot.IndexOf("Invoke-ProvisionSection -Name 'rollback'")
+if ($policyIndex -lt 0 -or $firstSectionIndex -lt 0 -or $policyIndex -gt $firstSectionIndex) {
+    throw 'the automatic restart is only suppressed after provisioning has already started changing things'
+}
+$answer = Get-Content -LiteralPath (Join-Path $repo 'assets/autounattend.xml') -Raw
+if ($answer -notmatch '<LogonCount>(\d+)</LogonCount>') {
+    throw 'the answer file has no LogonCount'
+}
+if ([int]$Matches[1] -le 1) {
+    throw "the answer file allows $($Matches[1]) autologon, so a restart lands on the logon screen and nothing resumes"
+}
+Write-Host 'first boot: an interrupted run resumes at the next logon'
+
 # ---- rollback snapshot ---------------------------------------------------------------
 $rollbackPath = Join-Path $repo 'provision/Save-RollbackState.ps1'
 if (-not (Test-Path -LiteralPath $rollbackPath)) { throw 'provision/Save-RollbackState.ps1 is missing' }

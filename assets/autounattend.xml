@@ -222,7 +222,11 @@
       <!-- 只自动登录一次，为的是让 FirstLogonCommands 无人值守跑完 -->
       <AutoLogon>
         <Enabled>true</Enabled>
-        <LogonCount>1</LogonCount>
+        <!-- 不止一次：Windows Update 在首启期间仍可达（语言包要从它下载），它会在准备好更新后重启
+             机器。2026.12.03.33 实测重启了两次，把 provisioning 打断在保留存储那一步，而
+             FirstLogonCommands 只跑第一次登录。多留几次自动登录，配合 FirstBoot 注册的登录任务，
+             重启后能自己续跑；provisioning 完成时 FirstBoot 会把 AutoAdminLogon 关掉。 -->
+        <LogonCount>10</LogonCount>
         <Username>{{ADMIN_USER}}</Username>
         <Password>
           <Value>{{ADMIN_PASSWORD}}</Value>
