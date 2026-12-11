@@ -1383,6 +1383,32 @@ registry:
     name: PreventDeviceMetadataFromNetwork
     type: dword
     value: 1
+  # 查找我的设备：默认未配置即"允许"，设备会用账户凭据向微软上报位置并在账户侧被拉取
+  # （FindMy.admx，key=SOFTWARE\Policies\Microsoft\FindMyDevice，整个 ADMX 只有
+  # AllowFindMyDevice 这一个值，没有单独的位置开关——定位能力本身由 privacy-deny 那条
+  # ConsentStore\location 挡掉）。写成 0 之后账户侧看不到这台设备，代价是设备丢了没法定位；
+  # 目标机是本地账号，这个功能本来也用不上。
+  - id: ds-findmydevice-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\FindMyDevice'
+    name: AllowFindMyDevice
+    type: dword
+    value: 0
+  # NCSI 主动探测：默认开着，系统会周期性向 www.msftconnecttest.com 取 connecttest.txt、
+  # 向 dns.msftncsi.com 发 DNS 查询来判断"有没有网"，网络状态一变化就再探一次
+  # （ICM.admx 的 NoActiveProbe，key=SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator）。
+  # 写策略键而不是 NlaSvc\Parameters\Internet\EnableActiveProbing：后者是服务自带的配置键，
+  # 服务重建配置或打补丁时会被改回 1，而策略键只有组策略写入者会动。
+  # 代价是网络图标常显示"无 Internet"，拿 NCSI 结论当联网判据的应用（部分 UWP、Office
+  # 激活检查）会认为没网；DHCP 取址与 DNS 解析都不受影响。
+  - id: ds-ncsi-probe-off
+    enabled: false
+    hive: software
+    key: 'Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator'
+    name: NoActiveProbe
+    type: dword
+    value: 1
   # 系统还原点：一次性虚拟机里没有意义，且每次装驱动都会吃掉几个 GB
   - id: ds-systemrestore-off
     enabled: false
